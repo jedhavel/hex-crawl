@@ -1,0 +1,130 @@
+// tiles.js
+
+export const TILE_TYPES = {
+    WALL: {
+        id: 'WALL',
+        glyph: '#',
+        name: 'Dressed Stone Wall',
+        walkable: false,
+        opaque: true,
+        moveCost: 99,
+        color: '#cbd5e1',
+        bgLit: '#2d3748',
+        bgDim: '#19202c',
+        strokeLit: '#64748b',
+        strokeDim: '#334155',
+        miniColor: '#475569'
+    },
+    CAVERN_WALL: {
+        id: 'CAVERN_WALL',
+        glyph: '%',
+        name: 'Rough Cavern Wall',
+        walkable: false,
+        opaque: true,
+        moveCost: 99,
+        color: '#d6d3d1',
+        bgLit: '#38302a',
+        bgDim: '#1f1a16',
+        strokeLit: '#78716c',
+        strokeDim: '#44403c',
+        miniColor: '#57534e'
+    },
+    FLOOR: {
+        id: 'FLOOR',
+        glyph: '.',
+        name: 'Flagstone Floor',
+        walkable: true,
+        opaque: false,
+        moveCost: 1,
+        color: '#475569',
+        bgLit: '#0e131b',
+        bgDim: '#080b10',
+        miniColor: '#64748b'
+    },
+    CAVERN_FLOOR: {
+        id: 'CAVERN_FLOOR',
+        glyph: ',',
+        name: 'Unworked Cavern Dirt',
+        walkable: true,
+        opaque: false,
+        moveCost: 1,
+        color: '#92400e',
+        bgLit: '#14100d',
+        bgDim: '#0b0907',
+        miniColor: '#78350f'
+    },
+    RUBBLE: {
+        id: 'RUBBLE',
+        glyph: '^',
+        name: 'Loose Scree & Rubble',
+        walkable: true,
+        opaque: false,
+        moveCost: 2,
+        color: '#b45309',
+        bgLit: '#1c150f',
+        bgDim: '#0f0b08',
+        miniColor: '#92400e'
+    },
+    DOOR_CLOSED: {
+        id: 'DOOR_CLOSED',
+        glyph: '+',
+        name: 'Closed Wooden Door',
+        walkable: false,
+        opaque: true,
+        moveCost: 1,
+        color: '#f59e0b',
+        bgLit: '#2b1e11',
+        bgDim: '#171009',
+        miniColor: '#d97706'
+    },
+    DOOR_OPEN: {
+        id: 'DOOR_OPEN',
+        glyph: '/',
+        name: 'Open Wooden Door',
+        walkable: true,
+        opaque: false,
+        moveCost: 1,
+        color: '#fde047',
+        bgLit: '#211c13',
+        bgDim: '#12100b',
+        miniColor: '#fbbf24'
+    },
+    PILLAR: {
+        id: 'PILLAR',
+        glyph: 'O',
+        name: 'Carved Stone Pillar',
+        walkable: false,
+        opaque: true,
+        moveCost: 99,
+        color: '#e2e8f0',
+        bgLit: '#2a3444',
+        bgDim: '#161c26',
+        strokeLit: '#64748b',
+        strokeDim: '#334155',
+        miniColor: '#64748b'
+    },
+    STAIRS_UP: {
+        id: 'STAIRS_UP',
+        glyph: '<',
+        name: 'Stone Stairs Up',
+        walkable: true,
+        opaque: false,
+        moveCost: 1,
+        color: '#38bdf8',
+        bgLit: '#102433',
+        bgDim: '#0a151f',
+        miniColor: '#38bdf8'
+    },
+    STAIRS_DOWN: {
+        id: 'STAIRS_DOWN',
+        glyph: '>',
+        name: 'Spiral Stairs Down',
+        walkable: true,
+        opaque: false,
+        moveCost: 1,
+        color: '#34d399',
+        bgLit: '#0f2922',
+        bgDim: '#091713',
+        miniColor: '#34d399'
+    }
+};

@@ -1,0 +1,544 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>GURPS Dungeon Crawler // Hex Prototype</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="style.css">
+    <script type="module" src="game.js" defer></script>
+</head>
+<body class="flex flex-col md:flex-row h-screen w-screen bg-[#090b0e] text-[#d4d8df]">
+
+    <!-- LEFT / MAIN VIEWPORT: Interactive Hex Dungeon Canvas -->
+    <main class="relative flex-1 h-[62vh] md:h-full overflow-hidden border-b md:border-b-0 md:border-r border-[#1f2633]">
+        <canvas id="hexCanvas" tabindex="0"></canvas>
+        
+        <!-- CRT Scanline Texture -->
+        <div class="crt-overlay absolute inset-0 z-10"></div>
+
+        <!-- Top-Left Floating Status Banner -->
+        <div class="absolute top-3 left-3 z-20 pointer-events-none flex flex-wrap items-center gap-2">
+            <div class="bg-[#0d1015]/90 border border-[#2a3344] px-3 py-1.5 rounded text-xs shadow-lg backdrop-blur-sm">
+                <span class="text-amber-400 font-bold">GURPS 4e // 80×80 HEX</span>
+                <span id="debugBadge" class="hidden ml-1.5 px-1.5 py-0.5 rounded bg-purple-500/20 border border-purple-500/50 text-purple-300 text-[10px] font-bold">DEBUG</span>
+                <span class="text-slate-500 mx-1.5">|</span>
+                <span class="text-emerald-400 font-semibold">Depth <span id="hudDepth">1</span></span>
+                <span class="text-slate-500 mx-1.5">|</span>
+                <span class="text-amber-300 font-semibold">Light: <span id="hudLightName">Torch</span> (<span id="hudLightRadius">6</span> yd)</span>
+            </div>
+            <div id="hoverTileBadge" class="hidden sm:block bg-[#0d1015]/90 border border-[#2a3344] px-3 py-1.5 rounded text-xs text-slate-300 shadow-lg backdrop-blur-sm">
+                Cursor: <span id="hoverCoords" class="text-amber-300">(0, 0)</span> • <span id="hoverDesc" class="text-slate-400">Solid Rock</span>
+            </div>
+        </div>
+
+        <!-- Look Mode Inspection Panel (Visible when pressing 'L') -->
+        <div id="lookPanel" class="hidden absolute bottom-12 left-3 z-30 max-w-md bg-[#0d1015]/95 border-2 border-sky-400/80 px-3.5 py-2.5 rounded text-xs shadow-2xl backdrop-blur-md">
+            <div class="flex items-center justify-between gap-4 border-b border-sky-500/30 pb-1 mb-1.5">
+                <span class="font-bold text-sky-300 uppercase tracking-wider">Look / Inspect Mode</span>
+                <span class="text-[10px] text-slate-400">[W E A D Z X] Move • [L / Esc] Exit</span>
+            </div>
+            <div id="lookCoords" class="text-amber-300 font-semibold mb-0.5">(0, 0) • 0 yd away</div>
+            <div id="lookDetails" class="text-slate-200 leading-relaxed">Flagstone Floor</div>
+        </div>
+
+        <!-- Directional Prompt Banner (Visible when pressing 'o' near multiple doors) -->
+        <div id="promptBanner" class="hidden absolute top-14 left-3 z-30 bg-amber-500/95 text-[#090b0e] border border-amber-300 px-3.5 py-2 rounded text-xs font-bold shadow-xl animate-pulse">
+            <span id="promptText">Open/Close door in which direction? [W E A D Z X] or [Esc]</span>
+        </div>
+
+        <!-- Top-Right Quick Controls (Zoom / Minimap / Inventory / Look / Reveal / Regenerate) -->
+        <div class="absolute top-3 right-3 z-20 flex flex-wrap items-center justify-end gap-1.5">
+            <button id="btnZoomOut" title="Zoom Out (-)" class="bg-[#11161f]/90 hover:bg-[#1b2332] active:scale-95 border border-[#2a3344] text-slate-300 px-2.5 py-1.5 rounded text-xs font-semibold shadow">
+                -
+            </button>
+            <button id="btnZoomIn" title="Zoom In (+)" class="bg-[#11161f]/90 hover:bg-[#1b2332] active:scale-95 border border-[#2a3344] text-slate-300 px-2.5 py-1.5 rounded text-xs font-semibold shadow">
+                +
+            </button>
+            <button id="btnLookMode" title="Toggle Look / Inspect Mode (L)" class="bg-[#11161f]/90 hover:bg-[#1b2332] active:scale-95 border border-sky-500/40 text-sky-300 px-2.5 py-1.5 rounded text-xs font-semibold shadow">
+                [L] Look
+            </button>
+            <button id="btnInventory" title="Open Inventory & Equipment Comparison (I)" class="bg-[#11161f]/90 hover:bg-[#1b2332] active:scale-95 border border-amber-500/40 text-amber-300 px-2.5 py-1.5 rounded text-xs font-semibold shadow">
+                [I] Gear
+            </button>
+            <button id="btnQuaffTop" title="Quaff a Potion from Pack (Q)" class="bg-[#11161f]/90 hover:bg-[#1b2332] active:scale-95 border border-emerald-500/40 text-emerald-300 px-2.5 py-1.5 rounded text-xs font-semibold shadow">
+                [Q] Quaff
+            </button>
+            <button id="btnMinimap" title="Toggle 80x80 Dungeon Map Overlay (M)" class="bg-[#11161f]/90 hover:bg-[#1b2332] active:scale-95 border border-[#2a3344] text-sky-300 px-2.5 py-1.5 rounded text-xs font-semibold shadow">
+                [M] Map
+            </button>
+            <button id="btnReveal" title="Toggle Omniscient Map Reveal (V)" class="hidden bg-[#11161f]/90 hover:bg-[#1b2332] active:scale-95 border border-[#2a3344] text-purple-300 px-2.5 py-1.5 rounded text-xs font-semibold shadow">
+                [V] Reveal
+            </button>
+            <button id="btnNewMap" title="Regenerate 80x80 Dungeon" class="bg-amber-500/15 hover:bg-amber-500/25 active:scale-95 border border-amber-500/40 text-amber-300 px-2.5 py-1.5 rounded text-xs font-semibold shadow">
+                Regen Map
+            </button>
+        </div>
+
+        <!-- GURPS Inventory & Equipment Comparison Modal ([I]) -->
+        <div id="inventoryOverlay" class="hidden absolute inset-3 sm:inset-5 z-40 bg-[#090b0e]/95 border border-[#2f3b52] rounded-lg shadow-2xl flex flex-col p-3.5 backdrop-blur-md">
+            <div class="flex items-center justify-between border-b border-[#1f2633] pb-2 mb-3">
+                <div class="flex flex-wrap items-center gap-2 text-xs">
+                    <span class="font-bold text-amber-400 uppercase tracking-wider">GURPS Pack &amp; Equipment</span>
+                    <span class="text-slate-500">|</span>
+                    <span id="invEncumbrance" class="text-emerald-400 font-semibold">Weight: 7.0 lbs • Encumbrance: None (0)</span>
+                </div>
+                <button id="btnCloseInventory" class="bg-[#181f2c] hover:bg-[#232d40] border border-[#2f3b52] text-slate-300 px-2.5 py-1 rounded text-xs font-semibold">
+                    Close [I / Esc]
+                </button>
+            </div>
+
+            <div class="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-3 overflow-y-auto pr-0.5">
+                <!-- Left Column: Anatomical Body Equipment Map & Ground Loot -->
+                <div class="lg:col-span-5 flex flex-col gap-3">
+                    <!-- Body Map / Paper Doll -->
+                    <div class="bg-[#11151d] border border-[#212836] rounded p-2.5 text-xs">
+                        <div class="flex items-center justify-between mb-2">
+                            <span class="text-[10px] uppercase tracking-wider text-amber-400 font-bold">Body Equipment Map</span>
+                            <span id="bodyTotalDr" class="text-[10px] text-sky-300 font-semibold">Torso DR 2 • Dodge 8</span>
+                        </div>
+
+                        <!-- Anatomical Diagram + Slot Callouts -->
+                        <div class="grid grid-cols-12 gap-1.5 items-center bg-[#090c11] border border-[#1a212e] rounded p-2">
+                            <!-- Left-side Slots (Head, Right Hand / Weapon, Arms, Legs) -->
+                            <div class="col-span-4 flex flex-col gap-1.5">
+                                <div id="slotHeadCard" class="bg-[#111620] border border-[#232c3d] rounded p-1.5">
+                                    <div class="text-[9px] uppercase text-slate-500">Head (Skull/Face)</div>
+                                    <div id="eqHeadName" class="text-[11px] font-semibold text-slate-400 truncate">Bare (DR 0)</div>
+                                </div>
+                                <div id="slotWeaponCard" class="bg-[#111620] border border-amber-500/40 rounded p-1.5 cursor-pointer" title="Click to sheathe weapon">
+                                    <div class="text-[9px] uppercase text-amber-400">Right Hand (Weapon)</div>
+                                    <div id="eqWeaponName" class="text-[11px] font-bold text-slate-100 truncate">Broadsword</div>
+                                    <div id="eqWeaponStats" class="text-[10px] text-amber-300/90 truncate">1d+1 cut • Sk 13</div>
+                                </div>
+                                <div id="slotArmsCard" class="bg-[#111620] border border-[#232c3d] rounded p-1.5">
+                                    <div class="text-[9px] uppercase text-slate-500">Arms / Hands</div>
+                                    <div id="eqArmsName" class="text-[11px] font-semibold text-slate-400 truncate">Unarmored (DR 0)</div>
+                                </div>
+                                <div id="slotLegsCard" class="bg-[#111620] border border-[#232c3d] rounded p-1.5">
+                                    <div class="text-[9px] uppercase text-slate-500">Legs (Thighs/Shins)</div>
+                                    <div id="eqLegsName" class="text-[11px] font-semibold text-slate-400 truncate">Cloth Hose (DR 0)</div>
+                                </div>
+                            </div>
+
+                            <!-- Center SVG Humanoid Silhouette with Equipment Nodes -->
+                            <div class="col-span-4 flex items-center justify-center">
+                                <svg viewBox="0 0 120 205" class="w-full max-w-[115px] h-auto">
+                                    <!-- Silhouette Base -->
+                                    <g fill="#161d29" stroke="#334155" stroke-width="1.6">
+                                        <!-- Head -->
+                                        <circle cx="60" cy="22" r="13" />
+                                        <!-- Neck & Torso -->
+                                        <path d="M44 40 L76 40 L80 96 L40 96 Z" rx="6" />
+                                        <!-- Left & Right Arms -->
+                                        <path d="M42 42 L22 86 L30 90 L44 54 Z" />
+                                        <path d="M78 42 L98 86 L90 90 L76 54 Z" />
+                                        <!-- Legs -->
+                                        <path d="M43 96 L39 164 L52 164 L57 112 L63 112 L68 164 L81 164 L77 96 Z" />
+                                        <!-- Left & Right Feet / Boots -->
+                                        <path d="M39 164 L52 164 L52 180 L30 180 L30 173 L39 169 Z" />
+                                        <path d="M68 164 L81 164 L81 169 L90 173 L90 180 L68 180 Z" />
+                                    </g>
+                                    <!-- Torso Armor Highlight Overlay -->
+                                    <path id="svgTorsoArmor" d="M44 40 L76 40 L80 96 L40 96 Z" fill="rgba(56, 189, 248, 0.22)" stroke="#38bdf8" stroke-width="1.8" />
+                                    <!-- Boots Highlight Overlay -->
+                                    <g id="svgBootsHighlight" fill="rgba(217, 119, 6, 0.22)" stroke="#d97706" stroke-width="1.4">
+                                        <path d="M39 164 L52 164 L52 180 L30 180 L30 173 L39 169 Z" />
+                                        <path d="M68 164 L81 164 L81 169 L90 173 L90 180 L68 180 Z" />
+                                    </g>
+                                    <!-- Right Hand Weapon Graphic -->
+                                    <g id="svgWeaponGraphic" stroke="#fbbf24" stroke-width="2" stroke-linecap="round">
+                                        <line x1="22" y1="88" x2="10" y2="46" />
+                                        <line x1="16" y1="81" x2="27" y2="78" />
+                                    </g>
+                                    <!-- Off-Hand Light Source Graphic -->
+                                    <g id="svgOffhandGraphic">
+                                        <circle cx="96" cy="84" r="5" fill="rgba(245, 158, 11, 0.35)" stroke="#f59e0b" stroke-width="1.5" />
+                                    </g>
+                                    <!-- Slot Connector Dots -->
+                                    <circle cx="60" cy="22" r="3" fill="#64748b" />
+                                    <circle cx="60" cy="66" r="4" fill="#38bdf8" />
+                                    <circle cx="22" cy="86" r="4" fill="#fbbf24" />
+                                    <circle cx="95" cy="86" r="3.5" fill="#f59e0b" />
+                                    <circle cx="46" cy="132" r="3" fill="#64748b" />
+                                    <circle cx="74" cy="132" r="3" fill="#64748b" />
+                                    <circle cx="42" cy="173" r="3.5" fill="#d97706" />
+                                    <circle cx="78" cy="173" r="3.5" fill="#d97706" />
+                                </svg>
+                            </div>
+
+                            <!-- Right-side Slots (Torso, Left Hand / Light, Feet) -->
+                            <div class="col-span-4 flex flex-col gap-1.5">
+                                <div id="slotTorsoCard" class="bg-[#111620] border border-sky-500/40 rounded p-1.5 cursor-pointer" title="Click to remove armor">
+                                    <div class="text-[9px] uppercase text-sky-400">Torso (Body Armor)</div>
+                                    <div id="eqArmorName" class="text-[11px] font-bold text-slate-100 truncate">Leather Jerkin</div>
+                                    <div id="eqArmorStats" class="text-[10px] text-sky-300/90 truncate">DR 2 • Dodge 8</div>
+                                </div>
+                                <div id="slotOffhandCard" class="bg-[#111620] border border-amber-500/30 rounded p-1.5 cursor-pointer" title="Click to stow light source">
+                                    <div class="text-[9px] uppercase text-amber-300">Left Hand (Light)</div>
+                                    <div id="eqOffhandName" class="text-[11px] font-semibold text-amber-200 truncate">Torch (3 yd)</div>
+                                </div>
+                                <div id="slotFeetCard" class="bg-[#111620] border border-amber-600/40 rounded p-1.5">
+                                    <div class="text-[9px] uppercase text-amber-400">Feet (Footwear)</div>
+                                    <div id="eqFeetName" class="text-[11px] font-semibold text-amber-200 truncate">Leather Boots (DR 1*)</div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Items on Current Hex -->
+                    <div class="flex-1 bg-[#11151d] border border-[#212836] rounded p-2.5 text-xs flex flex-col min-h-[105px]">
+                        <div class="flex items-center justify-between mb-1.5">
+                            <span class="text-[10px] uppercase tracking-wider text-emerald-400 font-bold">At Your Feet (Ground)</span>
+                            <button id="btnPickupAll" class="text-[10px] bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-300 px-2 py-0.5 rounded font-semibold">
+                                [G] Take All
+                            </button>
+                        </div>
+                        <div id="groundItemsList" class="flex-1 overflow-y-auto space-y-1 text-[11px]">
+                            <div class="italic text-slate-500">Nothing lying on this hex.</div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Middle Column: Backpack Items -->
+                <div class="lg:col-span-3 bg-[#11151d] border border-[#212836] rounded p-2.5 text-xs flex flex-col min-h-[160px]">
+                    <div class="flex items-center justify-between mb-2">
+                        <span class="text-[10px] uppercase tracking-wider text-slate-300 font-bold">Backpack</span>
+                        <span id="invCountBadge" class="text-[10px] text-slate-400">0 items</span>
+                    </div>
+                    <div id="backpackItemsList" class="flex-1 overflow-y-auto space-y-1.5">
+                        <!-- Inventory items injected here -->
+                    </div>
+                </div>
+
+                <!-- Right Column: Side-by-Side Inspection & Stat Comparison -->
+                <div class="lg:col-span-4 bg-[#11151d] border border-[#212836] rounded p-2.5 text-xs flex flex-col justify-between">
+                    <div id="itemComparisonPane" class="space-y-2.5">
+                        <div class="text-[10px] uppercase tracking-wider text-sky-400 font-bold">Inspect &amp; Compare</div>
+                        <div class="text-slate-400 italic py-6 text-center">
+                            Select any item from your backpack or the ground to inspect its GURPS stats and compare it against your equipped gear.
+                        </div>
+                    </div>
+                    <div id="itemActionButtons" class="pt-3 border-t border-[#1f2633] flex flex-wrap gap-2">
+                        <!-- Equip / Pickup / Drop buttons injected here -->
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Quaff Potion Selection Modal ([Q]) -->
+        <div id="quaffOverlay" class="hidden absolute inset-0 z-40 bg-[#090b0e]/80 flex items-center justify-center p-4 backdrop-blur-sm">
+            <div class="w-full max-w-md bg-[#0e1219] border border-emerald-500/50 rounded-lg shadow-2xl p-4 text-xs">
+                <div class="flex items-center justify-between border-b border-[#1f2633] pb-2 mb-3">
+                    <div>
+                        <span class="font-bold text-emerald-400 uppercase tracking-wider">Quaff a Potion</span>
+                        <span class="text-slate-500 ml-2">Select draught [a-z]</span>
+                    </div>
+                    <button id="btnCloseQuaff" class="bg-[#181f2c] hover:bg-[#232d40] border border-[#2f3b52] text-slate-300 px-2 py-0.5 rounded text-[11px] font-semibold">
+                        Esc
+                    </button>
+                </div>
+                <div id="quaffPotionList" class="space-y-1.5 max-h-60 overflow-y-auto">
+                    <!-- Potions injected here -->
+                </div>
+                <div class="mt-3 pt-2 border-t border-[#1f2633] text-[11px] text-slate-400 flex justify-between">
+                    <span>Quaffing takes 1 Ready/Concentrate turn (1s).</span>
+                    <span>HP: <strong id="quaffHpStat" class="text-emerald-400">11/11</strong> • FP: <strong id="quaffFpStat" class="text-sky-400">11/11</strong></span>
+                </div>
+            </div>
+        </div>
+
+        <!-- Eat Food Selection Modal ([Shift+E]) -->
+        <div id="eatOverlay" class="hidden absolute inset-0 z-40 bg-[#090b0e]/80 flex items-center justify-center p-4 backdrop-blur-sm">
+            <div class="w-full max-w-md bg-[#0e1219] border border-amber-500/50 rounded-lg shadow-2xl p-4 text-xs">
+                <div class="flex items-center justify-between border-b border-[#1f2633] pb-2 mb-3">
+                    <div>
+                        <span class="font-bold text-amber-400 uppercase tracking-wider">Eat Rations &amp; Provisions</span>
+                        <span class="text-slate-500 ml-2">Select food [a-z]</span>
+                    </div>
+                    <button id="btnCloseEat" class="bg-[#181f2c] hover:bg-[#232d40] border border-[#2f3b52] text-slate-300 px-2 py-0.5 rounded text-[11px] font-semibold">
+                        Esc
+                    </button>
+                </div>
+                <div id="eatFoodList" class="space-y-1.5 max-h-60 overflow-y-auto">
+                    <!-- Food items injected here -->
+                </div>
+                <div class="mt-3 pt-2 border-t border-[#1f2633] text-[11px] text-slate-400 flex justify-between">
+                    <span>Eating takes 1 turn (1s) and restores satiety.</span>
+                    <span>Status: <strong id="eatHungerStat" class="text-amber-300">Satiated</strong></span>
+                </div>
+            </div>
+        </div>
+
+        <!-- Get / Pick Up Items Modal ([G]) -->
+        <div id="pickupOverlay" class="hidden absolute inset-0 z-40 bg-[#090b0e]/80 flex items-center justify-center p-4 backdrop-blur-sm">
+            <div class="w-full max-w-md bg-[#0e1219] border border-lime-500/50 rounded-lg shadow-2xl p-4 text-xs">
+                <div class="flex items-center justify-between border-b border-[#1f2633] pb-2 mb-3">
+                    <div>
+                        <span class="font-bold text-lime-400 uppercase tracking-wider">Pick Up Ground Items</span>
+                        <span class="text-slate-500 ml-2">[a-z] Pick • [Tab] Take All</span>
+                    </div>
+                    <button id="btnClosePickup" class="bg-[#181f2c] hover:bg-[#232d40] border border-[#2f3b52] text-slate-300 px-2 py-0.5 rounded text-[11px] font-semibold">
+                        Esc
+                    </button>
+                </div>
+                <div id="pickupItemList" class="space-y-1.5 max-h-60 overflow-y-auto">
+                    <!-- Ground items injected here -->
+                </div>
+                <div class="mt-3 pt-2 border-t border-[#1f2633] flex items-center justify-between gap-2">
+                    <span id="pickupWeightInfo" class="text-[11px] text-slate-400">Carried: 7.0 lbs</span>
+                    <button id="btnPickupModalAll" class="bg-lime-500/20 hover:bg-lime-500/30 border border-lime-500/50 text-lime-300 px-3 py-1 rounded font-bold text-[11px]">
+                        [Tab] Take All
+                    </button>
+                </div>
+            </div>
+        </div>
+
+        <!-- Full 80x80 Dungeon Minimap Overlay (Toggled with 'M') -->
+        <div id="minimapOverlay" class="hidden absolute inset-3 sm:inset-6 z-40 bg-[#090b0e]/95 border border-[#2f3b52] rounded-lg shadow-2xl flex flex-col p-3.5 backdrop-blur-md">
+            <div class="flex items-center justify-between border-b border-[#1f2633] pb-2 mb-2.5">
+                <div class="flex items-center gap-2 text-xs">
+                    <span class="font-bold text-sky-400 uppercase tracking-wider">80×80 Dungeon Cartography</span>
+                    <span class="text-slate-500">|</span>
+                    <span class="text-emerald-400 font-semibold">Depth <span id="minimapDepth">1</span></span>
+                    <span class="text-slate-500">|</span>
+                    <span id="minimapStats" class="text-slate-400">0 Chambers • 0 Caverns</span>
+                </div>
+                <div class="flex items-center gap-1.5">
+                    <button id="btnMinimapReveal" class="hidden bg-[#181f2c] hover:bg-[#232d40] border border-purple-500/40 text-purple-300 px-2.5 py-1 rounded text-xs font-semibold">
+                        [V] Toggle Fog
+                    </button>
+                    <button id="btnCloseMinimap" class="bg-[#181f2c] hover:bg-[#232d40] border border-[#2f3b52] text-slate-300 px-2.5 py-1 rounded text-xs font-semibold">
+                        Close [M / Esc]
+                    </button>
+                </div>
+            </div>
+            <div class="flex-1 flex items-center justify-center overflow-hidden bg-[#05070a] rounded border border-[#1a202c] p-2">
+                <canvas id="minimapCanvas" class="max-w-full max-h-full object-contain cursor-pointer"></canvas>
+            </div>
+            <div class="flex flex-wrap items-center justify-between gap-2 pt-2 text-[11px] text-slate-400">
+                <div class="flex items-center gap-3">
+                    <span><span class="inline-block w-2.5 h-2.5 bg-amber-400 mr-1"></span>You (@)</span>
+                    <span><span class="inline-block w-2.5 h-2.5 bg-sky-400 mr-1"></span>Stairs Up (&lt;)</span>
+                    <span><span class="inline-block w-2.5 h-2.5 bg-emerald-400 mr-1"></span>Stairs Down (&gt;)</span>
+                    <span><span class="inline-block w-2.5 h-2.5 bg-rose-500 mr-1"></span>Inhabitant</span>
+                </div>
+                <span class="text-slate-500">Click anywhere on the minimap to pan camera</span>
+            </div>
+        </div>
+
+        <!-- Bottom-Left Tactical Hint -->
+        <div class="absolute bottom-3 left-3 z-20 pointer-events-none hidden sm:block">
+            <div class="bg-[#0d1015]/85 border border-[#222938] px-2.5 py-1 rounded text-[11px] text-slate-400">
+                Move: <span class="text-amber-400 font-semibold">W E A D Z X</span> • Look: <span class="text-sky-300 font-semibold">L</span> • Gear: <span class="text-amber-300 font-semibold">I</span> • Quaff: <span class="text-emerald-300 font-semibold">Q</span> • Eat: <span class="text-amber-300 font-semibold">Shift+E</span> • Rest: <span class="text-sky-300 font-semibold">R</span> • Get: <span class="text-lime-300 font-semibold">G</span> • Door: <span class="text-amber-400 font-semibold">O</span>
+            </div>
+        </div>
+    </main>
+
+    <!-- RIGHT SIDEBAR: GURPS Character Sheet, Hex Rose & Combat Log -->
+    <aside class="w-full md:w-[375px] lg:w-[410px] h-[38vh] md:h-full bg-[#0c0f14] flex flex-col justify-between overflow-hidden">
+        
+        <!-- Scrollable Top Section: GURPS Stats & Controls -->
+        <div class="p-3.5 overflow-y-auto space-y-3 border-b border-[#1f2633]">
+            
+            <!-- Header & Turn / Depth Status -->
+            <div class="flex items-center justify-between border-b border-[#1f2633] pb-2">
+                <div>
+                    <h1 class="text-sm font-bold tracking-wider text-amber-400 uppercase">Delver // Dungeon Crawl</h1>
+                    <p id="statHeaderSub" class="text-[11px] text-slate-400">TL3 • Enc: None (0) • Dodge 8 • DR 2</p>
+                </div>
+                <div class="text-right">
+                    <div class="text-xs font-bold text-emerald-400">DEPTH <span id="statDepth">1</span> • T<span id="statTurn">1</span></div>
+                    <div class="text-[11px] text-slate-400"><span id="statTime">0</span>s elapsed</div>
+                </div>
+            </div>
+
+            <!-- GURPS Primary Attributes & Secondary Characteristics -->
+            <div class="grid grid-cols-2 gap-2 text-xs">
+                <!-- Primary Attributes -->
+                <div class="bg-[#11151d] border border-[#212836] rounded p-2">
+                    <div class="text-[10px] uppercase tracking-wider text-slate-400 mb-1.5 font-semibold">Attributes (100 pt)</div>
+                    <div class="grid grid-cols-2 gap-y-1 gap-x-2">
+                        <div class="flex justify-between"><span class="text-slate-400">ST</span><span class="font-bold text-slate-100">11</span></div>
+                        <div class="flex justify-between"><span class="text-slate-400">IQ</span><span class="font-bold text-slate-100">10</span></div>
+                        <div class="flex justify-between"><span class="text-slate-400">DX</span><span class="font-bold text-slate-100">12</span></div>
+                        <div class="flex justify-between"><span class="text-slate-400">HT</span><span class="font-bold text-slate-100">11</span></div>
+                    </div>
+                </div>
+
+                <!-- Secondary Characteristics -->
+                <div class="bg-[#11151d] border border-[#212836] rounded p-2">
+                    <div class="text-[10px] uppercase tracking-wider text-slate-400 mb-1.5 font-semibold">Secondary</div>
+                    <div class="grid grid-cols-2 gap-y-1 gap-x-2">
+                        <div class="flex justify-between"><span class="text-slate-400">HP</span><span id="statHp" class="font-bold text-emerald-400">11/11</span></div>
+                        <div class="flex justify-between"><span class="text-slate-400">Dodge</span><span id="statDodge" class="font-bold text-slate-100">8</span></div>
+                        <div class="flex justify-between"><span class="text-slate-400">FP</span><span id="statFp" class="font-bold text-sky-400">11/11</span></div>
+                        <div class="flex justify-between"><span class="text-slate-400">Move</span><span id="statBasicMove" class="font-bold text-amber-400">5</span></div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Readied Weapon & Armor Summary -->
+            <div class="grid grid-cols-2 gap-2 text-xs">
+                <div class="bg-[#11151d] border border-[#212836] rounded p-2 truncate">
+                    <span class="text-[10px] uppercase tracking-wider text-slate-400 block">Readied Weapon</span>
+                    <span id="hudWeapon" class="font-semibold text-amber-300">Broadsword (1d+1)</span>
+                </div>
+                <div class="bg-[#11151d] border border-[#212836] rounded p-2 truncate">
+                    <span class="text-[10px] uppercase tracking-wider text-slate-400 block">Worn Armor</span>
+                    <span id="hudArmor" class="font-semibold text-sky-300">Leather (DR 2)</span>
+                </div>
+            </div>
+
+            <!-- Player Off-Hand Light & Hunger Status -->
+            <div class="grid grid-cols-2 gap-2 text-xs">
+                <div class="bg-[#11151d] border border-[#212836] rounded p-2 truncate">
+                    <span class="text-[10px] uppercase tracking-wider text-slate-400 block">Off-Hand Light</span>
+                    <span id="statLightSource" class="font-semibold text-amber-300">Torch — 3 yd</span>
+                </div>
+                <div class="bg-[#11151d] border border-[#212836] rounded p-2 truncate">
+                    <span class="text-[10px] uppercase tracking-wider text-slate-400 block">Sustenance</span>
+                    <span id="statHungerStatus" class="font-semibold text-emerald-400">Satiated (100%)</span>
+                </div>
+            </div>
+
+            <!-- Tactical Hex Telemetry & Current Footing -->
+            <div class="bg-[#11151d] border border-[#212836] rounded p-2.5 text-xs space-y-2">
+                <div class="flex items-center justify-between gap-2">
+                    <span class="text-slate-400 shrink-0">Footing:</span>
+                    <span id="statTerrain" class="font-semibold text-slate-200 truncate">Flagstone Floor (1 MP)</span>
+                </div>
+                <div class="grid grid-cols-3 gap-1.5 pt-1 border-t border-[#1d2432] text-center">
+                    <div class="bg-[#0c0f14] rounded p-1.5 border border-[#1a202c]">
+                        <div class="text-[10px] text-slate-500">GRID (col,row)</div>
+                        <div id="statCoords" class="font-bold text-slate-200 mt-0.5">(0, 0)</div>
+                    </div>
+                    <div class="bg-[#0c0f14] rounded p-1.5 border border-[#1a202c]">
+                        <div class="text-[10px] text-slate-500">FACING</div>
+                        <div id="statFacing" class="font-bold text-amber-400 mt-0.5">E (→)</div>
+                    </div>
+                    <div class="bg-[#0c0f14] rounded p-1.5 border border-[#1a202c]">
+                        <div class="text-[10px] text-slate-500">MOVE PTS</div>
+                        <div id="statMovePts" class="font-bold text-emerald-400 mt-0.5">5 / 5</div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Visible Inhabitants / Target Scanner -->
+            <div class="bg-[#11151d] border border-[#212836] rounded p-2 text-xs">
+                <div class="flex items-center justify-between mb-1">
+                    <span class="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">Inhabitants in Sight</span>
+                    <span id="statVisibleCount" class="text-[10px] text-slate-500">0 visible</span>
+                </div>
+                <div id="visibleEntitiesList" class="space-y-1 max-h-20 overflow-y-auto text-[11px] text-slate-400">
+                    <div class="italic text-slate-500">No creatures within torchlight.</div>
+                </div>
+            </div>
+
+            <!-- Interactive 6-Directional Hex Rose + Action Buttons -->
+            <div class="bg-[#11151d] border border-[#212836] rounded p-2.5">
+                <div class="flex items-center justify-between mb-2">
+                    <span class="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">Hex Rose &amp; Interactions</span>
+                    <span class="text-[10px] text-slate-500">Odd-R Pointy Hex</span>
+                </div>
+                
+                <!-- Staggered Hex Keyboard Layout -->
+                <div class="flex flex-col items-center justify-center gap-1.5 py-1">
+                    <!-- Top Row: W (NW) and E (NE) -->
+                    <div class="flex items-center gap-2">
+                        <button data-dir="NW" id="key-W" class="hex-key w-16 h-9 rounded bg-[#181f2c] border border-[#2f3b52] hover:border-amber-400/60 flex flex-col items-center justify-center leading-none">
+                            <span class="text-xs font-bold text-amber-400">W</span>
+                            <span class="text-[9px] text-slate-400 mt-0.5">↖ NW</span>
+                        </button>
+                        <button data-dir="NE" id="key-E" class="hex-key w-16 h-9 rounded bg-[#181f2c] border border-[#2f3b52] hover:border-amber-400/60 flex flex-col items-center justify-center leading-none">
+                            <span class="text-xs font-bold text-amber-400">E</span>
+                            <span class="text-[9px] text-slate-400 mt-0.5">NE ↗</span>
+                        </button>
+                    </div>
+                    
+                    <!-- Middle Row: A (W), S (Wait), D (E) -->
+                    <div class="flex items-center gap-2">
+                        <button data-dir="W" id="key-A" class="hex-key w-16 h-9 rounded bg-[#181f2c] border border-[#2f3b52] hover:border-amber-400/60 flex flex-col items-center justify-center leading-none">
+                            <span class="text-xs font-bold text-amber-400">A</span>
+                            <span class="text-[9px] text-slate-400 mt-0.5">← W</span>
+                        </button>
+                        <button data-dir="WAIT" id="key-S" class="hex-key w-16 h-9 rounded bg-[#141a24] border border-[#2a3447] hover:border-emerald-400/60 flex flex-col items-center justify-center leading-none" title="Wait / End Turn (S or Space)">
+                            <span class="text-xs font-bold text-emerald-400">S / ␣</span>
+                            <span class="text-[9px] text-slate-400 mt-0.5">WAIT</span>
+                        </button>
+                        <button data-dir="E" id="key-D" class="hex-key w-16 h-9 rounded bg-[#181f2c] border border-[#2f3b52] hover:border-amber-400/60 flex flex-col items-center justify-center leading-none">
+                            <span class="text-xs font-bold text-amber-400">D</span>
+                            <span class="text-[9px] text-slate-400 mt-0.5">E →</span>
+                        </button>
+                    </div>
+
+                    <!-- Bottom Row: Z (SW) and X (SE) -->
+                    <div class="flex items-center gap-2">
+                        <button data-dir="SW" id="key-Z" class="hex-key w-16 h-9 rounded bg-[#181f2c] border border-[#2f3b52] hover:border-amber-400/60 flex flex-col items-center justify-center leading-none">
+                            <span class="text-xs font-bold text-amber-400">Z</span>
+                            <span class="text-[9px] text-slate-400 mt-0.5">↙ SW</span>
+                        </button>
+                        <button data-dir="SE" id="key-X" class="hex-key w-16 h-9 rounded bg-[#181f2c] border border-[#2f3b52] hover:border-amber-400/60 flex flex-col items-center justify-center leading-none">
+                            <span class="text-xs font-bold text-amber-400">X</span>
+                            <span class="text-[9px] text-slate-400 mt-0.5">SE ↘</span>
+                        </button>
+                    </div>
+                </div>
+
+                <!-- Secondary Action Keys: [O] Open/Close Door, [G] Get Loot, [Q] Quaff Potion, [< / >] Stairs -->
+                <div class="grid grid-cols-3 gap-1.5 mt-2 pt-2 border-t border-[#1d2432]">
+                    <button id="btnOpenDoor" class="hex-key py-1.5 px-1.5 rounded bg-[#1c1915] border border-amber-500/40 hover:border-amber-400 text-amber-300 text-[11px] font-semibold flex items-center justify-center gap-1">
+                        <span class="bg-amber-500/20 px-1 py-0.5 rounded text-[10px] font-bold">O</span>
+                        <span>Door</span>
+                    </button>
+                    <button id="btnPickupLoot" class="hex-key py-1.5 px-1.5 rounded bg-[#161c15] border border-lime-500/40 hover:border-lime-400 text-lime-300 text-[11px] font-semibold flex items-center justify-center gap-1">
+                        <span class="bg-lime-500/20 px-1 py-0.5 rounded text-[10px] font-bold">G</span>
+                        <span>Get</span>
+                    </button>
+                    <button id="btnQuaffSidebar" class="hex-key py-1.5 px-1.5 rounded bg-[#11211b] border border-emerald-500/40 hover:border-emerald-400 text-emerald-300 text-[11px] font-semibold flex items-center justify-center gap-1">
+                        <span class="bg-emerald-500/20 px-1 py-0.5 rounded text-[10px] font-bold">Q</span>
+                        <span>Quaff</span>
+                    </button>
+                    <button id="btnEatSidebar" class="hex-key py-1.5 px-1.5 rounded bg-[#211a11] border border-amber-500/40 hover:border-amber-400 text-amber-300 text-[11px] font-semibold flex items-center justify-center gap-1" title="Eat Food Ration (Shift+E)">
+                        <span class="bg-amber-500/20 px-1 py-0.5 rounded text-[10px] font-bold">⇧E</span>
+                        <span>Eat</span>
+                    </button>
+                    <button id="btnRestSidebar" class="hex-key py-1.5 px-1.5 rounded bg-[#131b26] border border-sky-500/40 hover:border-sky-400 text-sky-300 text-[11px] font-semibold flex items-center justify-center gap-1" title="Rest to Recover FP (R)">
+                        <span class="bg-sky-500/20 px-1 py-0.5 rounded text-[10px] font-bold">R</span>
+                        <span>Rest</span>
+                    </button>
+                    <button id="btnUseStairs" class="hex-key py-1.5 px-1.5 rounded bg-[#111924] border border-sky-500/40 hover:border-sky-400 text-sky-300 text-[11px] font-semibold flex items-center justify-center gap-1">
+                        <span class="bg-sky-500/20 px-1 py-0.5 rounded text-[10px] font-bold">&lt;/&gt;</span>
+                        <span>Stairs</span>
+                    </button>
+                </div>
+            </div>
+
+            <!-- Tile Legend -->
+            <div class="flex flex-wrap items-center justify-between gap-1.5 text-[11px] text-slate-400 px-1">
+                <span><strong class="text-amber-400">@</strong> You</span>
+                <span><strong class="text-slate-200">#</strong> Wall</span>
+                <span><strong class="text-slate-400">.</strong> Stone</span>
+                <span><strong class="text-amber-500">+</strong>/<strong class="text-amber-300">/</strong> Door</span>
+                <span><strong class="text-cyan-300">|</strong>/<strong class="text-indigo-300">[</strong> Loot</span>
+                <span><strong class="text-sky-400">&lt;</strong> Up</span>
+                <span><strong class="text-emerald-400">&gt;</strong> Down</span>
+            </div>
+        </div>
+
+        <!-- Bottom Section: GURPS Combat & Action Log -->
+        <div class="flex-1 flex flex-col min-h-[110px] bg-[#080a0e] p-3 overflow-hidden">
+            <div class="flex items-center justify-between mb-1.5">
+                <span class="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">GURPS Turn &amp; Action Log (1s Turns)</span>
+                <button id="btnClearLog" class="text-[10px] text-slate-500 hover:text-slate-300">Clear</button>
+            </div>
+            <div id="actionLog" class="flex-1 overflow-y-auto space-y-1 text-xs font-mono pr-1">
+                <!-- Log entries injected here -->
+            </div>
+        </div>
+    </aside>
+</body>
+</html>

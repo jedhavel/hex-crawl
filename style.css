@@ -1,0 +1,68 @@
+/* Old-school terminal & GURPS RPG aesthetic */
+* {
+    box-sizing: border-box;
+    user-select: none;
+    -webkit-user-select: none;
+}
+
+body, html {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background-color: #090b0e;
+    color: #d4d8df;
+    font-family: 'Fira Code', monospace;
+}
+
+/* Subtle CRT scanline overlay */
+.crt-overlay {
+    background: linear-gradient(
+        rgba(18, 16, 16, 0) 50%, 
+        rgba(0, 0, 0, 0.22) 50%
+    );
+    background-size: 100% 4px;
+    pointer-events: none;
+}
+
+/* Custom thin terminal scrollbar */
+::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+}
+
+::-webkit-scrollbar-track {
+    background: #0d1015;
+}
+
+::-webkit-scrollbar-thumb {
+    background: #27303f;
+    border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+    background: #3d4b63;
+}
+
+/* Interactive hex keycap styling */
+.hex-key {
+    transition: all 0.08s ease;
+    box-shadow: 0 2px 0 #161b24;
+}
+
+.hex-key:active,
+.hex-key.pressed {
+    transform: translateY(2px);
+    box-shadow: 0 0 0 #161b24;
+    background-color: #f59e0b;
+    color: #090b0e;
+    border-color: #fbbf24;
+}
+
+canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    cursor: crosshair;
+}
