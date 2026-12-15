@@ -212,6 +212,15 @@ export const STARTING_SKILLS = [
         desc: 'Unarmed strikes, pommel smashes, and close-quarters parries.'
     },
     {
+        id: 'fast_draw',
+        name: 'Fast-Draw (Quick-Draw)',
+        attr: 'DX',
+        difficulty: 'E',
+        points: 0,
+        category: 'Combat',
+        desc: 'Roll vs. skill when swapping weapons or shields to ready them instantly (0 energy) instead of spending a 1s Ready maneuver.'
+    },
+    {
         id: 'stealth',
         name: 'Stealth',
         attr: 'DX',

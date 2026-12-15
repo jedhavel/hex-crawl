@@ -6,9 +6,12 @@ import { DungeonGenerator } from './dungen.js';
 import { INHABITANT_ARCHETYPES } from './inhabitant_archetypes.js';
 import { ITEM_TEMPLATES, isStackableItem, createItemInstance } from './item_templates.js';
 import {
+    ENERGY_PER_SECOND,
     evaluateGurpsRoll,
     getVitalCondition,
     ensureCombatFields,
+    pruneActorWorldTimeStates,
+    isAllOutDefenseActive,
     resetActorRoundDefenses,
     checkConsciousnessForActiveManeuver,
     tickPlayerCombatEffectsOnTurnEnd,
@@ -212,7 +215,19 @@ const state = {
         parriesThisTurn: 0,
         blocksThisTurn: 0,
         attackedWithUnbalanced: false,
-        movePointsRemaining: 5,
+        dodgeTimestamps: [],
+        parryTimestamps: [],
+        blockTimestamps: [],
+        unbalancedAttackUntil: 0,
+        shockExpiresAt: 0,
+        allOutDefenseUntil: 0,
+        allOutDefenseType: 'NONE',
+        nextConsciousnessCheckTime: 0,
+        lastStunRecoveryRollTime: -Infinity,
+        energy: 0,
+        energyRate: 1.0,
+        pendingStepDiscount: 0,
+        pendingStepTime: -Infinity,
         equippedWeapon: null,
         equippedArmor: null,
         equippedOffhand: null,
@@ -232,6 +247,8 @@ const state = {
         kills: 0
     },
     turn: 1,
+    worldTime: 0,
+    lastWholeSecondTick: 0,
     elapsedSeconds: 0,
     dungeonLevel: 1,
     revealAll: false,
@@ -437,7 +454,6 @@ const GURPS_STAT_UPGRADES = [
         desc: 'Increases tactical movement speed by +1 hex/yard per 1-second turn.',
         apply(p) {
             p.bonusMove += 1;
-            p.movePointsRemaining += 1;
         }
     },
     {
@@ -1204,6 +1220,8 @@ function restartNewDelver() {
     p.parry = 8;
     p.parryUnbalanced = false;
     p.block = 0;
+    p.energy = 0;
+    p.energyRate = 1.0;
     resetActorRoundDefenses(p);
     p.inventory = [];
 
@@ -1241,6 +1259,9 @@ function generateDungeon80x80() {
                 ent.shieldSkill = arch.shieldSkill;
             }
         }
+        ent.basicSpeed = (ent.dx + ent.ht) / 4;
+        ent.energy = 0;
+        ent.energyRate = 1.0;
         resetActorRoundDefenses(ent);
     }
     state.stairsUp = level.stairsUp;
@@ -1250,11 +1271,14 @@ function generateDungeon80x80() {
     state.player.row = level.stairsUp.row;
     state.player.sensedDangerUids = [];
 
+    state.worldTime = 0;
+    state.lastWholeSecondTick = 0;
     state.turn = 1;
     state.elapsedSeconds = 0;
+    state.player.energy = 0;
+    state.player.energyRate = 1.0;
     resetActorRoundDefenses(state.player);
     recalculatePlayerStats();
-    state.player.movePointsRemaining = state.player.basicMove;
     computeFOV();
     centerCameraOnPlayer(true);
     updateHUD();
@@ -1281,11 +1305,11 @@ function getHungerState() {
     return { label: 'Starving', color: 'text-rose-400 font-bold', stPenalty: 1, fpCapPenalty: 2 };
 }
 
-function tickHunger(amount = 1) {
+function tickHunger(amount = 1, wholeSecond = state.lastWholeSecondTick) {
     const p = state.player;
     // Subterranean Survival skill >= 12 occasionally conserves ration energy
     const survLvl = getSkillEffectiveLevel(p, 'survival_underground');
-    if (survLvl >= 12 && state.turn % 5 === 0) {
+    if (survLvl >= 12 && wholeSecond % 5 === 0) {
         return;
     }
 
@@ -1296,7 +1320,7 @@ function tickHunger(amount = 1) {
     if (prevState !== nextState) {
         logMessage(`Your stomach growls — you are now ${nextState}.`, nextState === 'Starving' ? 'warn' : 'interact');
     }
-    if (p.hunger === 0 && state.turn % 10 === 0 && p.fp > 1) {
+    if (p.hunger === 0 && wholeSecond % 10 === 0 && p.fp > 1) {
         p.fp = Math.max(1, p.fp - 1);
         logMessage('Starvation saps 1 FP!', 'warn');
     }
@@ -1367,9 +1391,6 @@ function recalculatePlayerStats() {
 
     p.dodge = rawDodge + p.db;
     p.basicMove = rawMove;
-    if (p.movePointsRemaining > p.basicMove) {
-        p.movePointsRemaining = p.basicMove;
-    }
 
     if (w && w.canParry === false) {
         p.parry = 0;
@@ -1422,6 +1443,28 @@ function formatWeaponDamage(w) {
     return `${w.dmgDie}d${modStr} ${w.dmgType}`;
 }
 
+function hasVisibleLivingEnemy() {
+    return state.inhabitants.some(ent => {
+        if (!isLivingInhabitant(ent)) return false;
+        const cell = getCell(ent.col, ent.row);
+        return Boolean(cell && cell.visible);
+    });
+}
+
+function resolveReadyActionCost(category, itemName, verb = 'ready') {
+    if (category === 'WEAPON' || category === 'SHIELD') {
+        const fdSkill = getSkillEffectiveLevel(state.player, 'fast_draw');
+        const check = evaluateGurpsRoll(fdSkill);
+        if (check.success) {
+            logMessage(`Fast-Draw SUCCESS (rolled ${check.roll} vs ${fdSkill})! You ${verb} ${itemName} instantaneously (0 energy).`, 'system');
+            return 0;
+        }
+        logMessage(`Fast-Draw failed (rolled ${check.roll} vs ${fdSkill}) — spending a 1s Ready maneuver to ${verb} ${itemName}.`, 'interact');
+        return ENERGY_PER_SECOND;
+    }
+    return ENERGY_PER_SECOND;
+}
+
 function pickupGroundItems(specificUid = null) {
     if (state.player.isDead || state.player.isUnconscious) return;
 
@@ -1431,13 +1474,20 @@ function pickupGroundItems(specificUid = null) {
         return;
     }
 
+    if (!checkConsciousnessForActiveManeuver(state.player, 'pick up gear', logMessage, state.worldTime)) {
+        if (state.pickupOpen) togglePickupModal(false);
+        if (state.inventoryOpen) toggleInventoryModal(false);
+        spendPlayerEnergy(ENERGY_PER_SECOND);
+        return;
+    }
+
     if (specificUid !== null) {
         const idx = cell.items.findIndex(it => it.uid === specificUid);
         if (idx === -1) return;
         const [picked] = cell.items.splice(idx, 1);
         const qtyLabel = (picked.qty || 1) > 1 ? ` (x${picked.qty})` : '';
         addItemToInventory(picked);
-        logMessage(`You pick up ${picked.name}${qtyLabel}.`, 'interact');
+        logMessage(`You pick up ${picked.name}${qtyLabel} (Ready maneuver).`, 'interact');
     } else {
         const names = cell.items
             .map(it => `${it.name}${(it.qty || 1) > 1 ? ` (x${it.qty})` : ''}`)
@@ -1446,11 +1496,16 @@ function pickupGroundItems(specificUid = null) {
             addItemToInventory(it);
         }
         cell.items = [];
-        logMessage(`You gather: ${names}.`, 'interact');
+        logMessage(`You gather: ${names} (Ready maneuver).`, 'interact');
     }
 
     recalculatePlayerStats();
-    updateHUD();
+    spendPlayerEnergy(ENERGY_PER_SECOND);
+    if (state.player.isDead || state.player.isUnconscious) {
+        if (state.inventoryOpen) toggleInventoryModal(false);
+        if (state.pickupOpen) togglePickupModal(false);
+        return;
+    }
     if (state.inventoryOpen) renderInventoryModal();
     if (state.pickupOpen) renderPickupModal();
 }
@@ -1528,11 +1583,22 @@ function renderPickupModal() {
     });
 }
 
-function equipItemFromBackpack(uid) {
+function equipItemFromBackpack(uid, { spendEnergy = true } = {}) {
     if (state.player.isDead) return;
     const idx = state.player.inventory.findIndex(it => it.uid === uid);
     if (idx === -1) return;
     const item = state.player.inventory[idx];
+
+    if (spendEnergy) {
+        const verb = (item.category === 'FOOD' || item.category === 'CONSUMABLE') ? `use ${item.name}` : `ready ${item.name}`;
+        if (!checkConsciousnessForActiveManeuver(state.player, verb, logMessage, state.worldTime)) {
+            if (state.inventoryOpen) toggleInventoryModal(false);
+            spendPlayerEnergy(ENERGY_PER_SECOND);
+            return;
+        }
+    }
+
+    let actionCost = 0;
 
     if (item.category === 'WEAPON') {
         state.player.inventory.splice(idx, 1);
@@ -1542,6 +1608,7 @@ function equipItemFromBackpack(uid) {
         state.player.equippedWeapon = item;
         recalculatePlayerStats();
         logMessage(`You ready ${item.name} (${formatWeaponDamage(item)}, ${state.player.activeWeaponSkillName} ${state.player.weaponSkill}).`, 'interact');
+        if (spendEnergy) actionCost = resolveReadyActionCost(item.category, item.name, 'ready');
     } else if (item.category === 'ARMOR') {
         state.player.inventory.splice(idx, 1);
         if (state.player.equippedArmor) {
@@ -1549,6 +1616,7 @@ function equipItemFromBackpack(uid) {
         }
         state.player.equippedArmor = item;
         logMessage(`You don ${item.name} (DR ${item.dr}).`, 'interact');
+        if (spendEnergy) actionCost = resolveReadyActionCost(item.category, item.name, 'don');
     } else if (item.category === 'LIGHT') {
         state.player.inventory.splice(idx, 1);
         const prevOff = state.player.equippedOffhand;
@@ -1559,6 +1627,7 @@ function equipItemFromBackpack(uid) {
         recalculatePlayerStats();
         const swapNote = prevOff && prevOff.category === 'SHIELD' ? ` (unstrapped ${prevOff.name})` : '';
         logMessage(`You hold ${item.name} in your off-hand (${state.player.lightRadius}-yard radius)${swapNote}.`, 'interact');
+        if (spendEnergy) actionCost = resolveReadyActionCost(item.category, item.name, 'ready');
     } else if (item.category === 'SHIELD') {
         state.player.inventory.splice(idx, 1);
         const prevOff = state.player.equippedOffhand;
@@ -1574,6 +1643,7 @@ function equipItemFromBackpack(uid) {
             `You strap ${item.name} to your off-hand (DB +${item.db}, Block ${state.player.block}, Dodge ${state.player.dodge}, Parry ${state.player.parry})${lightWarn}.`,
             'interact'
         );
+        if (spendEnergy) actionCost = resolveReadyActionCost(item.category, item.name, 'strap');
     } else if (item.category === 'FOOD') {
         if ((item.qty || 1) > 1) {
             item.qty -= 1;
@@ -1586,6 +1656,7 @@ function equipItemFromBackpack(uid) {
             state.player.fp = Math.min(state.player.maxFp, state.player.fp + item.healFp);
         }
         logMessage(`You eat ${item.name}. You feel ${getHungerState().label.toLowerCase()}!`, 'system');
+        if (spendEnergy) actionCost = ENERGY_PER_SECOND;
     } else if (item.category === 'CONSUMABLE') {
         if ((item.qty || 1) > 1) {
             item.qty -= 1;
@@ -1611,30 +1682,54 @@ function equipItemFromBackpack(uid) {
             state.player.fp = Math.min(state.player.maxFp, state.player.fp + item.healFp);
             logMessage(`You drink ${item.name} and recover ${state.player.fp - before} FP!`, 'system');
         }
+        if (spendEnergy) actionCost = ENERGY_PER_SECOND;
     }
 
     recalculatePlayerStats();
     computeFOV();
     updateHUD();
+    if (actionCost > 0) {
+        spendPlayerEnergy(actionCost);
+    }
+    if (state.player.isDead || state.player.isUnconscious) {
+        if (state.inventoryOpen) toggleInventoryModal(false);
+        return;
+    }
     if (state.inventoryOpen) renderInventoryModal();
 }
 
 function unequipSlot(slot) {
     if (state.player.isDead) return;
     const p = state.player;
+    const targetItem = slot === 'WEAPON'
+        ? p.equippedWeapon
+        : (slot === 'ARMOR' ? p.equippedArmor : (slot === 'OFFHAND' ? p.equippedOffhand : null));
+    if (!targetItem) return;
+
+    if (!checkConsciousnessForActiveManeuver(p, `stow ${targetItem.name}`, logMessage, state.worldTime)) {
+        if (state.inventoryOpen) toggleInventoryModal(false);
+        spendPlayerEnergy(ENERGY_PER_SECOND);
+        return;
+    }
+
+    let actionCost = ENERGY_PER_SECOND;
     if (slot === 'WEAPON' && p.equippedWeapon) {
         logMessage(`You sheathe ${p.equippedWeapon.name}.`, 'normal');
         p.inventory.push(p.equippedWeapon);
         p.equippedWeapon = null;
+        actionCost = resolveReadyActionCost('WEAPON', targetItem.name, 'sheathe');
     } else if (slot === 'ARMOR' && p.equippedArmor) {
         logMessage(`You remove ${p.equippedArmor.name}.`, 'normal');
         p.inventory.push(p.equippedArmor);
         p.equippedArmor = null;
+        actionCost = ENERGY_PER_SECOND;
     } else if (slot === 'OFFHAND' && p.equippedOffhand) {
         if (p.equippedOffhand.category === 'SHIELD') {
             logMessage(`You unstrap ${p.equippedOffhand.name} (DB +${p.equippedOffhand.db} removed).`, 'normal');
+            actionCost = resolveReadyActionCost('SHIELD', targetItem.name, 'unstrap');
         } else {
             logMessage(`You stow ${p.equippedOffhand.name}. Darkness closes in (0-yard radius)!`, 'warn');
+            actionCost = ENERGY_PER_SECOND;
         }
         p.inventory.push(p.equippedOffhand);
         p.equippedOffhand = null;
@@ -1642,6 +1737,13 @@ function unequipSlot(slot) {
     recalculatePlayerStats();
     computeFOV();
     updateHUD();
+    if (actionCost > 0) {
+        spendPlayerEnergy(actionCost);
+    }
+    if (state.player.isDead || state.player.isUnconscious) {
+        if (state.inventoryOpen) toggleInventoryModal(false);
+        return;
+    }
     if (state.inventoryOpen) renderInventoryModal();
 }
 
@@ -1767,14 +1869,12 @@ function eatFoodByUid(uid) {
     if (!item) return;
 
     toggleEatModal(false);
-    if (!checkConsciousnessForActiveManeuver(state.player, 'eat rations', logMessage)) {
-        advanceTurnIfNeeded(true);
-        updateHUD();
+    if (!checkConsciousnessForActiveManeuver(state.player, 'eat rations', logMessage, state.worldTime)) {
+        spendPlayerEnergy(ENERGY_PER_SECOND);
         return;
     }
-    equipItemFromBackpack(uid);
-    advanceTurnIfNeeded(true);
-    updateHUD();
+    equipItemFromBackpack(uid, { spendEnergy: false });
+    spendPlayerEnergy(ENERGY_PER_SECOND);
 }
 
 function toggleQuaffModal(forceState = null) {
@@ -1849,14 +1949,12 @@ function quaffPotionByUid(uid) {
     if (!item) return;
 
     toggleQuaffModal(false);
-    if (!checkConsciousnessForActiveManeuver(state.player, `quaff ${item.name}`, logMessage)) {
-        advanceTurnIfNeeded(true);
-        updateHUD();
+    if (!checkConsciousnessForActiveManeuver(state.player, `quaff ${item.name}`, logMessage, state.worldTime)) {
+        spendPlayerEnergy(ENERGY_PER_SECOND);
         return;
     }
-    equipItemFromBackpack(uid);
-    advanceTurnIfNeeded(true);
-    updateHUD();
+    equipItemFromBackpack(uid, { spendEnergy: false });
+    spendPlayerEnergy(ENERGY_PER_SECOND);
 }
 
 function renderInventoryModal() {
@@ -2200,8 +2298,10 @@ function renderItemComparisonPane() {
         `;
         document.getElementById('btnModalPickup').addEventListener('click', () => {
             pickupGroundItems(item.uid);
-            state.selectedItemSource = 'INVENTORY';
-            renderInventoryModal();
+            if (state.inventoryOpen && !state.player.isDead && !state.player.isUnconscious) {
+                state.selectedItemSource = 'INVENTORY';
+                renderInventoryModal();
+            }
         });
     } else {
         const primaryLabel = item.category === 'CONSUMABLE'
@@ -2218,14 +2318,6 @@ function renderItemComparisonPane() {
         `;
         if (primaryLabel) {
             document.getElementById('btnModalEquip').addEventListener('click', () => {
-                if (item.category === 'CONSUMABLE' || item.category === 'FOOD') {
-                    if (!checkConsciousnessForActiveManeuver(state.player, `consume ${item.name}`, logMessage)) {
-                        toggleInventoryModal(false);
-                        advanceTurnIfNeeded(true);
-                        updateHUD();
-                        return;
-                    }
-                }
                 equipItemFromBackpack(item.uid);
             });
         }
@@ -2445,162 +2537,259 @@ function hasNearbyAlertedOrVisibleThreats() {
     });
 }
 
-function advanceTurnIfNeeded(forceEndTurn = false) {
-    if (state.player.isDead) {
-        recalculatePlayerStats();
-        updateHUD();
-        showDeathModalIfDead();
-        return;
+function advanceWorldTime(dt) {
+    if (dt <= 0) return;
+    state.worldTime += dt;
+    const snap = val => (Math.abs(val) < 1e-6 ? 0 : val);
+    state.player.energy = snap((state.player.energy || 0) + dt * (state.player.energyRate || 1.0));
+    for (const ent of state.inhabitants) {
+        if (!isLivingInhabitant(ent)) continue;
+        ent.energy = snap((ent.energy || 0) + dt * (ent.energyRate || 1.0));
     }
 
-    if (forceEndTurn || state.player.movePointsRemaining <= 0) {
-        tickPlayerCombatEffectsOnTurnEnd(state.player, hasNearbyAlertedOrVisibleThreats(), logMessage);
+    state.elapsedSeconds = Number((state.worldTime / ENERGY_PER_SECOND).toFixed(1));
+    state.turn = Math.floor((state.worldTime + 1e-6) / ENERGY_PER_SECOND) + 1;
 
+    const wholeSeconds = Math.floor((state.worldTime + 1e-6) / ENERGY_PER_SECOND);
+    while (state.lastWholeSecondTick < wholeSeconds) {
+        state.lastWholeSecondTick += 1;
+        tickHunger(1, state.lastWholeSecondTick);
         if (!state.player.isDead) {
-            processInhabitantsTurn();
-        }
-
-        recalculatePlayerStats();
-
-        if (state.player.isDead) {
-            updateHUD();
-            showDeathModalIfDead();
-            return;
-        }
-
-        state.turn += 1;
-        state.elapsedSeconds += 1;
-        tickHunger(1);
-        resetActorRoundDefenses(state.player);
-        state.player.movePointsRemaining = state.player.basicMove;
-
-        let safetyCounter = 0;
-        while (state.player.isUnconscious && !state.player.isDead && safetyCounter < 4) {
-            safetyCounter++;
-            processInhabitantsTurn();
-            recalculatePlayerStats();
-            if (state.player.isDead) break;
-            state.turn += 1;
-            state.elapsedSeconds += 1;
-            tickHunger(1);
-            resetActorRoundDefenses(state.player);
-            tickPlayerCombatEffectsOnTurnEnd(state.player, hasNearbyAlertedOrVisibleThreats(), logMessage);
-            recalculatePlayerStats();
-        }
-
-        state.player.movePointsRemaining = state.player.basicMove;
-        if (state.player.isDead) {
-            updateHUD();
-            showDeathModalIfDead();
+            const tickTime = state.lastWholeSecondTick * ENERGY_PER_SECOND;
+            tickPlayerCombatEffectsOnTurnEnd(state.player, hasNearbyAlertedOrVisibleThreats(), logMessage, tickTime);
         }
     }
 }
 
-function processInhabitantsTurn() {
-    // Player Stealth skill reduces monster detection range!
-    const stealthLvl = getSkillEffectiveLevel(state.player, 'stealth');
-    const spotRange = Math.max(4, 7 - Math.max(0, Math.floor((stealthLvl - 11) / 2)));
+function spendPlayerEnergy(cost, { isStep = false, stepCostForDiscount = 0 } = {}) {
+    if (isStep) {
+        state.player.pendingStepDiscount = Math.min(stepCostForDiscount, 80);
+        state.player.pendingStepTime = state.worldTime;
+    } else {
+        state.player.pendingStepDiscount = 0;
+        state.player.pendingStepTime = -Infinity;
+    }
+    state.player.energy = (state.player.energy || 0) - cost;
+    runEnergyScheduler();
+}
 
-    for (const ent of state.inhabitants) {
-        if (!isLivingInhabitant(ent)) continue;
+function runEnergyScheduler() {
+    const MAX_SCHEDULER_STEPS = 2000;
+    let unconsciousBurst = 0;
+
+    for (let step = 0; step < MAX_SCHEDULER_STEPS; step++) {
         if (state.player.isDead) break;
+        pruneActorWorldTimeStates(state.player, state.worldTime);
 
-        resetActorRoundDefenses(ent);
-        const distToPlayer = offsetDistance(ent.col, ent.row, state.player.col, state.player.row);
-
-        if (distToPlayer <= spotRange) {
-            const ray = offsetLineDraw(ent.col, ent.row, state.player.col, state.player.row);
-            let sightBlocked = false;
-            for (let i = 1; i < ray.length - 1; i++) {
-                const c = getCell(ray[i].col, ray[i].row);
-                if (!c || c.type.opaque) {
-                    sightBlocked = true;
-                    break;
-                }
+        const readyActors = [];
+        if ((state.player.energy || 0) >= 0) {
+            readyActors.push({ kind: 'PLAYER', actor: state.player, speed: state.player.basicSpeed || 5.75 });
+        }
+        for (const ent of state.inhabitants) {
+            if (!isLivingInhabitant(ent)) continue;
+            if ((ent.energy || 0) >= 0) {
+                readyActors.push({
+                    kind: 'INHABITANT',
+                    actor: ent,
+                    speed: ent.basicSpeed || ((ent.dx + ent.ht) / 4)
+                });
             }
-            if (!sightBlocked) {
-                if (!ent.alerted && getCell(ent.col, ent.row)?.visible) {
-                    logMessage(`${ent.name} (${ent.glyph}) spots you and prepares to engage!`, 'warn');
-                }
-                ent.alerted = true;
-            }
-        } else if (distToPlayer > 14) {
-            ent.alerted = false;
         }
 
-        if (distToPlayer === 1 && ent.alerted) {
-            resolveInhabitantMeleeAttack({
-                attacker: ent,
-                player: state.player,
-                logFn: logMessage
-            });
-            recalculatePlayerStats();
-            if (state.player.isDead) break;
+        if (readyActors.length === 0) {
+            let minDt = Infinity;
+            if ((state.player.energy || 0) < 0) {
+                const dtP = -state.player.energy / (state.player.energyRate || 1.0);
+                if (dtP < minDt) minDt = dtP;
+            }
+            for (const ent of state.inhabitants) {
+                if (!isLivingInhabitant(ent)) continue;
+                if ((ent.energy || 0) < 0) {
+                    const dtE = -ent.energy / (ent.energyRate || 1.0);
+                    if (dtE < minDt) minDt = dtE;
+                }
+            }
+            if (!Number.isFinite(minDt) || minDt <= 0) break;
+            advanceWorldTime(minDt);
             continue;
         }
 
-        if (ent.isStunned) continue;
+        // Highest Basic Speed acts first; Player wins exact ties
+        readyActors.sort((a, b) => {
+            if (b.speed !== a.speed) return b.speed - a.speed;
+            return a.kind === 'PLAYER' ? -1 : 1;
+        });
 
-        const entCond = getVitalCondition(ent);
-        if (entCond.halveMoveAndDodge && Math.random() < 0.35) continue;
-
-        let chosenDir = null;
-        if (ent.alerted && ent.behavior !== 'GUARD') {
-            let bestDist = distToPlayer;
-            for (const dirKey of Object.keys(HEX_DIRECTIONS)) {
-                const nb = getNeighborOffset(ent.col, ent.row, dirKey);
-                const cell = getCell(nb.col, nb.row);
-                if (!cell) continue;
-                if (nb.col === state.player.col && nb.row === state.player.row) continue;
-                if (getInhabitantAt(nb.col, nb.row)) continue;
-
-                if (cell.type.id === 'DOOR_CLOSED' && !cell.locked && ent.iq >= 7) {
-                    cell.type = TILE_TYPES.DOOR_OPEN;
-                    if (cell.visible) {
-                        logMessage(`${ent.name} swings open a wooden door!`, 'warn');
-                    }
-                    chosenDir = null;
-                    break;
-                }
-
-                if (!cell.type.walkable) continue;
-                const d = offsetDistance(nb.col, nb.row, state.player.col, state.player.row);
-                if (d < bestDist) {
-                    bestDist = d;
-                    chosenDir = dirKey;
-                }
+        const next = readyActors[0];
+        if (next.kind === 'PLAYER') {
+            if (state.player.isUnconscious) {
+                if (unconsciousBurst >= 4) break;
+                unconsciousBurst++;
+                state.player.energy -= ENERGY_PER_SECOND;
+                continue;
             }
-        } else if (Math.random() < 0.35) {
-            const dirs = Object.keys(HEX_DIRECTIONS);
-            const randomDir = dirs[Math.floor(Math.random() * dirs.length)];
-            const nb = getNeighborOffset(ent.col, ent.row, randomDir);
+            break;
+        }
+
+        processSingleInhabitantAction(next.actor);
+        recalculatePlayerStats();
+    }
+
+    recalculatePlayerStats();
+    computeFOV();
+    updateHUD();
+    if (state.minimapOpen) renderMinimap();
+    if (state.player.isDead) {
+        showDeathModalIfDead();
+    }
+}
+
+function processSingleInhabitantAction(ent) {
+    pruneActorWorldTimeStates(ent, state.worldTime);
+    if (!isLivingInhabitant(ent) || state.player.isDead) {
+        ent.energy = (ent.energy || 0) - ENERGY_PER_SECOND;
+        return;
+    }
+
+    // Player Stealth skill reduces monster detection range!
+    const stealthLvl = getSkillEffectiveLevel(state.player, 'stealth');
+    const spotRange = Math.max(4, 7 - Math.max(0, Math.floor((stealthLvl - 11) / 2)));
+    const distToPlayer = offsetDistance(ent.col, ent.row, state.player.col, state.player.row);
+
+    if (distToPlayer <= spotRange) {
+        const ray = offsetLineDraw(ent.col, ent.row, state.player.col, state.player.row);
+        let sightBlocked = false;
+        for (let i = 1; i < ray.length - 1; i++) {
+            const c = getCell(ray[i].col, ray[i].row);
+            if (!c || c.type.opaque) {
+                sightBlocked = true;
+                break;
+            }
+        }
+        if (!sightBlocked) {
+            if (!ent.alerted && getCell(ent.col, ent.row)?.visible) {
+                logMessage(`${ent.name} (${ent.glyph}) spots you and prepares to engage!`, 'warn');
+            }
+            ent.alerted = true;
+        }
+    } else if (distToPlayer > 14) {
+        ent.alerted = false;
+    }
+
+    if (ent.isStunned) {
+        const rec = evaluateGurpsRoll(ent.ht);
+        if (rec.success) {
+            ent.isStunned = false;
+            if (getCell(ent.col, ent.row)?.visible) {
+                logMessage(`${ent.name} shakes off its stun!`, 'combat');
+            }
+        }
+        ent.pendingStepDiscount = 0;
+        ent.pendingStepTime = -Infinity;
+        ent.energy = (ent.energy || 0) - ENERGY_PER_SECOND;
+        return;
+    }
+
+    if (distToPlayer === 1 && ent.alerted) {
+        let attackCost = ENERGY_PER_SECOND;
+        if (
+            ent.pendingStepDiscount > 0 &&
+            (state.worldTime - ent.pendingStepTime) <= ENERGY_PER_SECOND
+        ) {
+            attackCost = Math.max(20, ENERGY_PER_SECOND - ent.pendingStepDiscount);
+        }
+        ent.pendingStepDiscount = 0;
+        ent.pendingStepTime = -Infinity;
+
+        resolveInhabitantMeleeAttack({
+            attacker: ent,
+            player: state.player,
+            logFn: logMessage,
+            worldTime: state.worldTime
+        });
+        ent.energy = (ent.energy || 0) - attackCost;
+        return;
+    }
+
+    const entCond = getVitalCondition(ent);
+    const effMove = Math.max(1, entCond.halveMoveAndDodge ? Math.ceil((ent.move || 5) / 2) : (ent.move || 5));
+
+    let chosenDir = null;
+    if (ent.alerted && ent.behavior !== 'GUARD') {
+        let bestDist = distToPlayer;
+        for (const dirKey of Object.keys(HEX_DIRECTIONS)) {
+            const nb = getNeighborOffset(ent.col, ent.row, dirKey);
             const cell = getCell(nb.col, nb.row);
-            if (
-                cell &&
-                cell.type.walkable &&
-                !(nb.col === state.player.col && nb.row === state.player.row) &&
-                !getInhabitantAt(nb.col, nb.row)
-            ) {
-                chosenDir = randomDir;
+            if (!cell) continue;
+            if (nb.col === state.player.col && nb.row === state.player.row) continue;
+            if (getInhabitantAt(nb.col, nb.row)) continue;
+
+            if (cell.type.id === 'DOOR_CLOSED' && !cell.locked && ent.iq >= 7) {
+                cell.type = TILE_TYPES.DOOR_OPEN;
+                if (cell.visible) {
+                    logMessage(`${ent.name} swings open a wooden door!`, 'warn');
+                }
+                ent.pendingStepDiscount = 0;
+                ent.pendingStepTime = -Infinity;
+                ent.energy = (ent.energy || 0) - ENERGY_PER_SECOND;
+                return;
+            }
+
+            if (!cell.type.walkable) continue;
+            const d = offsetDistance(nb.col, nb.row, state.player.col, state.player.row);
+            if (d < bestDist) {
+                bestDist = d;
+                chosenDir = dirKey;
             }
         }
-
-        if (chosenDir) {
-            const nb = getNeighborOffset(ent.col, ent.row, chosenDir);
-            ent.col = nb.col;
-            ent.row = nb.row;
-            ent.facing = chosenDir;
+    } else if (Math.random() < 0.35) {
+        const dirs = Object.keys(HEX_DIRECTIONS);
+        const randomDir = dirs[Math.floor(Math.random() * dirs.length)];
+        const nb = getNeighborOffset(ent.col, ent.row, randomDir);
+        const cell = getCell(nb.col, nb.row);
+        if (
+            cell &&
+            cell.type.walkable &&
+            !(nb.col === state.player.col && nb.row === state.player.row) &&
+            !getInhabitantAt(nb.col, nb.row)
+        ) {
+            chosenDir = randomDir;
         }
+    }
+
+    if (chosenDir) {
+        const nb = getNeighborOffset(ent.col, ent.row, chosenDir);
+        const destCell = getCell(nb.col, nb.row);
+        const tileMoveCost = (destCell && destCell.type && destCell.type.moveCost) ? destCell.type.moveCost : 1;
+        const baseStepCost = ENERGY_PER_SECOND / effMove;
+        const stepCost = baseStepCost * tileMoveCost;
+        ent.col = nb.col;
+        ent.row = nb.row;
+        ent.facing = chosenDir;
+        ent.pendingStepDiscount = Math.min(baseStepCost, 80);
+        ent.pendingStepTime = state.worldTime;
+        ent.energy = (ent.energy || 0) - stepCost;
+    } else {
+        ent.pendingStepDiscount = 0;
+        ent.pendingStepTime = -Infinity;
+        ent.energy = (ent.energy || 0) - ENERGY_PER_SECOND;
     }
 }
 
 function handlePlayerBumpAttack(ent, dir) {
     if (state.player.isDead) return;
 
-    if (!checkConsciousnessForActiveManeuver(state.player, `attack ${ent.name}`, logMessage)) {
-        advanceTurnIfNeeded(true);
-        updateHUD();
+    if (!checkConsciousnessForActiveManeuver(state.player, `attack ${ent.name}`, logMessage, state.worldTime)) {
+        spendPlayerEnergy(ENERGY_PER_SECOND);
         return;
+    }
+
+    let attackCost = ENERGY_PER_SECOND;
+    if (
+        state.player.pendingStepDiscount > 0 &&
+        (state.worldTime - state.player.pendingStepTime) <= ENERGY_PER_SECOND
+    ) {
+        attackCost = Math.max(20, ENERGY_PER_SECOND - state.player.pendingStepDiscount);
     }
 
     triggerBumpAnimation(dir);
@@ -2621,12 +2810,11 @@ function handlePlayerBumpAttack(ent, dir) {
             if (state.level) state.level.inhabitants = state.inhabitants;
             return dropNotice;
         },
-        logFn: logMessage
+        logFn: logMessage,
+        worldTime: state.worldTime
     });
 
-    advanceTurnIfNeeded(true);
-    updateHUD();
-    if (state.minimapOpen) renderMinimap();
+    spendPlayerEnergy(attackCost);
 }
 
 function handleUseStairs(requestedDirection = null) {
@@ -2636,9 +2824,8 @@ function handleUseStairs(requestedDirection = null) {
     if (!currentCell) return;
 
     if (currentCell.type.id === 'STAIRS_DOWN' || currentCell.type.id === 'STAIRS_UP') {
-        if (!checkConsciousnessForActiveManeuver(state.player, 'climb the stairs', logMessage)) {
-            advanceTurnIfNeeded(true);
-            updateHUD();
+        if (!checkConsciousnessForActiveManeuver(state.player, 'climb the stairs', logMessage, state.worldTime)) {
+            spendPlayerEnergy(ENERGY_PER_SECOND);
             return;
         }
     }
@@ -2744,9 +2931,7 @@ function attemptLockpickOnDoor(cell, dir) {
             'warn'
         );
     }
-    advanceTurnIfNeeded(true);
-    updateHUD();
-    if (state.minimapOpen) renderMinimap();
+    spendPlayerEnergy(ENERGY_PER_SECOND);
 }
 
 function toggleDoorInDirection(dirKey) {
@@ -2757,9 +2942,8 @@ function toggleDoorInDirection(dirKey) {
     const dir = HEX_DIRECTIONS[dirKey];
     if (!dir) return;
 
-    if (!checkConsciousnessForActiveManeuver(state.player, 'work a door', logMessage)) {
-        advanceTurnIfNeeded(true);
-        updateHUD();
+    if (!checkConsciousnessForActiveManeuver(state.player, 'work a door', logMessage, state.worldTime)) {
+        spendPlayerEnergy(ENERGY_PER_SECOND);
         return;
     }
 
@@ -2779,11 +2963,10 @@ function toggleDoorInDirection(dirKey) {
             return;
         }
         cell.type = TILE_TYPES.DOOR_OPEN;
-        state.player.movePointsRemaining = Math.max(0, state.player.movePointsRemaining - 1);
         triggerBumpAnimation(dir);
         computeFOV();
-        logMessage(`You unlatch and open the wooden door to the ${dir.label} (${dir.arrow}).`, 'interact');
-        advanceTurnIfNeeded(false);
+        logMessage(`You unlatch and open the wooden door to the ${dir.label} (${dir.arrow}) (Ready maneuver).`, 'interact');
+        spendPlayerEnergy(ENERGY_PER_SECOND);
     } else {
         if (getInhabitantAt(nb.col, nb.row)) {
             logMessage(`An inhabitant stands in the doorway to the ${dir.label}!`, 'warn');
@@ -2791,15 +2974,11 @@ function toggleDoorInDirection(dirKey) {
             return;
         }
         cell.type = TILE_TYPES.DOOR_CLOSED;
-        state.player.movePointsRemaining = Math.max(0, state.player.movePointsRemaining - 1);
         triggerBumpAnimation(dir);
         computeFOV();
-        logMessage(`You pull the wooden door shut to the ${dir.label} (${dir.arrow}).`, 'interact');
-        advanceTurnIfNeeded(false);
+        logMessage(`You pull the wooden door shut to the ${dir.label} (${dir.arrow}) (Ready maneuver).`, 'interact');
+        spendPlayerEnergy(ENERGY_PER_SECOND);
     }
-
-    updateHUD();
-    if (state.minimapOpen) renderMinimap();
 }
 
 function handleMove(dirKey) {
@@ -2836,11 +3015,9 @@ function handleMove(dirKey) {
         return;
     }
 
-    const isStartOfMoveTurn = state.player.movePointsRemaining === state.player.basicMove;
-    if ((state.player.hp <= 0 && isStartOfMoveTurn) || state.player.isStunned || state.player.isUnconscious) {
-        if (!checkConsciousnessForActiveManeuver(state.player, 'move', logMessage)) {
-            advanceTurnIfNeeded(true);
-            updateHUD();
+    if (state.player.hp <= 0 || state.player.isStunned || state.player.isUnconscious) {
+        if (!checkConsciousnessForActiveManeuver(state.player, 'move', logMessage, state.worldTime)) {
+            spendPlayerEnergy(ENERGY_PER_SECOND);
             return;
         }
     }
@@ -2852,7 +3029,10 @@ function handleMove(dirKey) {
         }
         targetCell.type = TILE_TYPES.DOOR_OPEN;
         triggerBumpAnimation(dir);
-        logMessage(`You push open the unlocked door to the ${dir.label} (${dir.arrow}) and step through.`, 'interact');
+        computeFOV();
+        logMessage(`You unlatch and swing open the wooden door to the ${dir.label} (${dir.arrow}) (Ready maneuver).`, 'interact');
+        spendPlayerEnergy(ENERGY_PER_SECOND);
+        return;
     }
 
     if (!targetCell.type.walkable) {
@@ -2867,44 +3047,33 @@ function handleMove(dirKey) {
     }
 
     const cost = targetCell.type.moveCost;
-    if (cost > state.player.movePointsRemaining) {
-        logMessage(`Not enough Move Points for ${targetCell.type.name} (${cost} MP needed). Refreshing 1s turn...`, 'warn');
-        advanceTurnIfNeeded(true);
-        if (state.player.isDead || state.player.isUnconscious) {
-            updateHUD();
-            return;
-        }
-        if (state.player.hp <= 0) {
-            if (!checkConsciousnessForActiveManeuver(state.player, 'keep moving', logMessage)) {
-                advanceTurnIfNeeded(true);
-                updateHUD();
-                return;
-            }
-        }
-    }
+    const baseMove = Math.max(1, state.player.basicMove);
+    const baseStepCost = ENERGY_PER_SECOND / baseMove;
+    const stepEnergyCost = baseStepCost * cost;
 
     state.player.col = nb.col;
     state.player.row = nb.row;
-    state.player.movePointsRemaining -= cost;
 
     if (targetCell.discovery && targetCell.discovery.discovered) {
         logMessage(`You stand beside ${targetCell.discovery.name} (${targetCell.discovery.glyph}). Press [C] to view your Character Sheet & Journal.`, 'interact');
     }
 
     if (targetCell.items && targetCell.items.length > 0) {
-        const autoPicked = [];
-        for (let i = targetCell.items.length - 1; i >= 0; i--) {
-            const groundIt = targetCell.items[i];
-            if (isStackableItem(groundIt) &&
-                state.player.inventory.some(invIt => invIt.templateId === groundIt.templateId)) {
-                targetCell.items.splice(i, 1);
-                addItemToInventory(groundIt);
-                autoPicked.push(`${groundIt.name}${(groundIt.qty || 1) > 1 ? ` (x${groundIt.qty})` : ''}`);
+        if (!hasVisibleLivingEnemy()) {
+            const autoPicked = [];
+            for (let i = targetCell.items.length - 1; i >= 0; i--) {
+                const groundIt = targetCell.items[i];
+                if (isStackableItem(groundIt) &&
+                    state.player.inventory.some(invIt => invIt.templateId === groundIt.templateId)) {
+                    targetCell.items.splice(i, 1);
+                    addItemToInventory(groundIt);
+                    autoPicked.push(`${groundIt.name}${(groundIt.qty || 1) > 1 ? ` (x${groundIt.qty})` : ''}`);
+                }
             }
-        }
-        if (autoPicked.length > 0) {
-            recalculatePlayerStats();
-            logMessage(`Auto-picked up and stacked: ${autoPicked.reverse().join(', ')}.`, 'system');
+            if (autoPicked.length > 0) {
+                recalculatePlayerStats();
+                logMessage(`Auto-picked up and stacked: ${autoPicked.reverse().join(', ')}.`, 'system');
+            }
         }
         if (targetCell.items.length > 0) {
             const names = targetCell.items
@@ -2918,28 +3087,53 @@ function handleMove(dirKey) {
     } else if (targetCell.type.id === 'STAIRS_UP') {
         logMessage(`You step onto Stone Stairs Up (<). Press [<] or [Enter] to ascend.`, 'system');
     } else if (cost > 1) {
-        logMessage(`Step ${dir.arrow} onto ${targetCell.type.name} [Bad Footing: 2 MP].`, 'move');
+        logMessage(`Step ${dir.arrow} onto ${targetCell.type.name} [Bad Footing: 2× step cost].`, 'move');
     }
 
-    computeFOV();
     centerCameraOnPlayer(false);
-    advanceTurnIfNeeded(false);
-    updateHUD();
-    if (state.minimapOpen) renderMinimap();
+    spendPlayerEnergy(stepEnergyCost, { isStep: true, stepCostForDiscount: baseStepCost });
 }
 
-function handleWait() {
+function handleDoNothingWait() {
     if (state.player.isDead) return;
     if (state.awaitingDoorDirection) {
         state.awaitingDoorDirection = false;
         hidePromptBanner();
     }
+    state.player.allOutDefenseUntil = 0;
+    state.player.allOutDefenseType = 'NONE';
     const statusNote = state.player.hp <= 0
         ? ' (steadying yourself at ≤0 HP — no HT consciousness roll required)'
         : '';
-    logMessage(`You take the Do Nothing / Wait maneuver (1 second elapsed)${statusNote}.`, 'system');
-    advanceTurnIfNeeded(true);
-    updateHUD();
+    logMessage(`You take the Do Nothing / Wait maneuver (1.0s)${statusNote}.`, 'system');
+    spendPlayerEnergy(ENERGY_PER_SECOND);
+}
+
+function handleAllOutDefense() {
+    if (state.player.isDead) return;
+    if (state.awaitingDoorDirection) {
+        state.awaitingDoorDirection = false;
+        hidePromptBanner();
+    }
+    if (!checkConsciousnessForActiveManeuver(state.player, 'take All-Out Defense', logMessage, state.worldTime)) {
+        spendPlayerEnergy(ENERGY_PER_SECOND);
+        return;
+    }
+    state.player.allOutDefenseType = 'DOUBLE';
+    state.player.allOutDefenseUntil = state.worldTime + ENERGY_PER_SECOND;
+    logMessage(
+        'You take the All-Out Defense (Double Defense) maneuver for 1.0s — if your first Active Defense fails, you may attempt a second different defense!',
+        'system'
+    );
+    spendPlayerEnergy(ENERGY_PER_SECOND);
+}
+
+function handleWaitOrDefend() {
+    if (hasVisibleLivingEnemy()) {
+        handleAllOutDefense();
+    } else {
+        handleDoNothingWait();
+    }
 }
 
 function handleRest() {
@@ -2949,21 +3143,14 @@ function handleRest() {
         hidePromptBanner();
     }
 
-    const hasVisibleHostile = state.inhabitants.some(ent => {
-        if (!isLivingInhabitant(ent)) return false;
-        const cell = getCell(ent.col, ent.row);
-        return cell && cell.visible;
-    });
-
-    if (hasVisibleHostile) {
+    if (hasVisibleLivingEnemy()) {
         logMessage('You cannot rest with enemies in sight!', 'warn');
         return;
     }
 
     if (state.player.fp >= state.player.maxFp && state.player.hp >= state.player.maxHp) {
         logMessage('You are already fully rested (FP and HP at maximum).', 'normal');
-        advanceTurnIfNeeded(true);
-        updateHUD();
+        spendPlayerEnergy(ENERGY_PER_SECOND);
         return;
     }
 
@@ -2974,20 +3161,14 @@ function handleRest() {
     for (let i = 0; i < 10; i++) {
         if (state.player.isDead) break;
         turnsRested++;
-        advanceTurnIfNeeded(true);
+        spendPlayerEnergy(ENERGY_PER_SECOND);
 
         if (turnsRested % fpInterval === 0 && state.player.fp < state.player.maxFp && state.player.hunger > 0) {
             state.player.fp += 1;
             fpRecovered += 1;
         }
 
-        const spottedThreat = state.inhabitants.some(ent => {
-            if (!isLivingInhabitant(ent)) return false;
-            const cell = getCell(ent.col, ent.row);
-            return cell && cell.visible;
-        });
-
-        if (spottedThreat) {
+        if (hasVisibleLivingEnemy()) {
             logMessage(`Rest interrupted after ${turnsRested}s — an enemy enters your light! (+${fpRecovered} FP)`, 'warn');
             updateHUD();
             return;
@@ -3011,6 +3192,7 @@ function handleRest() {
 
 function updateHUD() {
     recalculatePlayerStats();
+    pruneActorWorldTimeStates(state.player, state.worldTime);
     ensureCharacterToolbarButton();
 
     const cpBadge = document.getElementById('hudCpBadge');
@@ -3031,7 +3213,7 @@ function updateHUD() {
     document.getElementById('statDepth').textContent = state.dungeonLevel;
     document.getElementById('minimapDepth').textContent = state.dungeonLevel;
     document.getElementById('statTurn').textContent = state.turn;
-    document.getElementById('statTime').textContent = state.elapsedSeconds;
+    document.getElementById('statTime').textContent = state.elapsedSeconds.toFixed(1);
     document.getElementById('statCoords').textContent = `(${state.player.col}, ${state.player.row})`;
 
     const vital = getVitalCondition(state.player);
@@ -3060,12 +3242,14 @@ function updateHUD() {
         defRow.innerHTML = `<span>Parry <strong class="text-amber-300">${parryStr}</strong></span><span>Block <strong class="text-sky-300">${blockStr}</strong></span><span>DB <strong class="text-emerald-300">+${p.db}</strong></span>`;
     }
 
+    const aodActive = isAllOutDefenseActive(p, state.worldTime);
     const shockTag = p.shockPenalty < 0 ? ` • Shock ${p.shockPenalty}` : '';
     const stunTag = p.isStunned ? ' • STUNNED' : '';
+    const aodTag = aodActive ? ' • All-Out Def' : '';
     const dbTag = p.db > 0 ? ` • DB +${p.db}` : '';
     const pts = computeCharacterPointBreakdown(p);
     document.getElementById('statHeaderSub').textContent =
-        `${pts.grandTotal} PT • ${vital.label}${shockTag}${stunTag} • CP: ${p.unspentCp} • DR ${p.dr}${dbTag}`;
+        `${pts.grandTotal} PT • ${vital.label}${aodTag}${shockTag}${stunTag} • CP: ${p.unspentCp} • DR ${p.dr}${dbTag}`;
 
     const eqW = p.equippedWeapon;
     const eqA = p.equippedArmor;
@@ -3104,7 +3288,33 @@ function updateHUD() {
 
     const f = HEX_DIRECTIONS[state.player.facing];
     document.getElementById('statFacing').textContent = `${state.player.facing} (${f.arrow})`;
-    document.getElementById('statMovePts').textContent = `${state.player.movePointsRemaining} / ${state.player.basicMove}`;
+
+    const stanceEl = document.getElementById('statStance');
+    if (stanceEl) {
+        if (p.isDead) {
+            stanceEl.className = 'font-bold text-rose-500 mt-0.5 truncate';
+            stanceEl.textContent = 'Dead';
+        } else if (p.isUnconscious) {
+            stanceEl.className = 'font-bold text-purple-400 mt-0.5 truncate';
+            stanceEl.textContent = 'Unconscious';
+        } else if (p.isStunned) {
+            stanceEl.className = 'font-bold text-amber-400 mt-0.5 truncate';
+            stanceEl.textContent = 'Stunned';
+        } else if (aodActive) {
+            stanceEl.className = 'font-bold text-sky-300 mt-0.5 truncate';
+            stanceEl.textContent = 'All-Out Def';
+        } else {
+            stanceEl.className = 'font-bold text-emerald-400 mt-0.5 truncate';
+            stanceEl.textContent = 'Normal';
+        }
+    }
+
+    const keySLabelEl = document.getElementById('keySLabel');
+    if (keySLabelEl) {
+        const enemyVisible = hasVisibleLivingEnemy();
+        keySLabelEl.textContent = enemyVisible ? 'DEFEND' : 'WAIT';
+        keySLabelEl.className = enemyVisible ? 'text-[9px] text-sky-300 font-bold mt-0.5' : 'text-[9px] text-slate-400 mt-0.5';
+    }
 
     const underCell = getCell(state.player.col, state.player.row);
     if (underCell) {
@@ -3710,10 +3920,17 @@ window.addEventListener('keydown', (e) => {
         return;
     }
 
-    if (key === KEYMAP.WAIT_KEY || e.code === KEYMAP.WAIT_CODE) {
+    if (key === KEYMAP.WAIT_KEY) {
         e.preventDefault();
         flashKeycap('key-S');
-        handleWait();
+        handleWaitOrDefend();
+        return;
+    }
+
+    if (e.code === KEYMAP.WAIT_CODE) {
+        e.preventDefault();
+        flashKeycap('key-S');
+        handleDoNothingWait();
         return;
     }
 
@@ -3729,7 +3946,7 @@ window.addEventListener('keydown', (e) => {
 document.querySelectorAll('.hex-key[data-dir]').forEach(btn => {
     btn.addEventListener('click', () => {
         const dir = btn.getAttribute('data-dir');
-        if (dir === 'WAIT') handleWait();
+        if (dir === 'WAIT') handleWaitOrDefend();
         else handleMove(dir);
         canvas.focus();
     });
@@ -3855,7 +4072,7 @@ canvas.addEventListener('click', (e) => {
         if (cell && (cell.type.id === 'STAIRS_DOWN' || cell.type.id === 'STAIRS_UP')) {
             handleUseStairs(null);
         } else {
-            handleWait();
+            handleWaitOrDefend();
         }
         return;
     }

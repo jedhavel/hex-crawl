@@ -21,6 +21,8 @@
 import { hasAdvantage } from './character.js';
 import { ITEM_TEMPLATES } from './item_templates.js';
 
+export const ENERGY_PER_SECOND = 100;
+
 export const WOUNDING_MULTIPLIERS = {
     'pi-': 0.5,
     'cr': 1.0,
@@ -167,20 +169,69 @@ export function ensureCombatFields(actor) {
     if (typeof actor.highestDeathThresholdChecked !== 'number') {
         actor.highestDeathThresholdChecked = 0;
     }
-    // Per-round Active Defense & Unbalanced Weapon tracking
+    // Per-round Active Defense & Unbalanced Weapon tracking (world-time sliding windows)
     if (typeof actor.dodgesThisTurn !== 'number') actor.dodgesThisTurn = 0;
     if (typeof actor.parriesThisTurn !== 'number') actor.parriesThisTurn = 0;
     if (typeof actor.blocksThisTurn !== 'number') actor.blocksThisTurn = 0;
     if (typeof actor.attackedWithUnbalanced !== 'boolean') actor.attackedWithUnbalanced = false;
+    if (!Array.isArray(actor.dodgeTimestamps)) actor.dodgeTimestamps = [];
+    if (!Array.isArray(actor.parryTimestamps)) actor.parryTimestamps = [];
+    if (!Array.isArray(actor.blockTimestamps)) actor.blockTimestamps = [];
+    if (typeof actor.unbalancedAttackUntil !== 'number') actor.unbalancedAttackUntil = 0;
+    if (typeof actor.shockExpiresAt !== 'number') actor.shockExpiresAt = 0;
+    if (typeof actor.allOutDefenseUntil !== 'number') actor.allOutDefenseUntil = 0;
+    if (typeof actor.allOutDefenseType !== 'string') actor.allOutDefenseType = 'NONE';
+    if (typeof actor.nextConsciousnessCheckTime !== 'number') actor.nextConsciousnessCheckTime = 0;
+    if (typeof actor.lastStunRecoveryRollTime !== 'number') actor.lastStunRecoveryRollTime = -Infinity;
+    if (typeof actor.energy !== 'number') actor.energy = 0;
+    if (typeof actor.energyRate !== 'number') actor.energyRate = 1.0;
+    if (typeof actor.pendingStepDiscount !== 'number') actor.pendingStepDiscount = 0;
+    if (typeof actor.pendingStepTime !== 'number') actor.pendingStepTime = -Infinity;
 }
 
-/** Resets per-round defense & unbalanced attack flags at the start of an actor's turn */
+/** Synchronizes sliding 1.0s (ENERGY_PER_SECOND) defense, shock, and stance states to worldTime */
+export function pruneActorWorldTimeStates(actor, worldTime = 0) {
+    ensureCombatFields(actor);
+    const keepRecent = ts => (worldTime - ts) < ENERGY_PER_SECOND;
+    actor.dodgeTimestamps = actor.dodgeTimestamps.filter(keepRecent);
+    actor.parryTimestamps = actor.parryTimestamps.filter(keepRecent);
+    actor.blockTimestamps = actor.blockTimestamps.filter(keepRecent);
+    actor.dodgesThisTurn = actor.dodgeTimestamps.length;
+    actor.parriesThisTurn = actor.parryTimestamps.length;
+    actor.blocksThisTurn = actor.blockTimestamps.length;
+    actor.attackedWithUnbalanced = worldTime < actor.unbalancedAttackUntil;
+    if (worldTime >= actor.shockExpiresAt) {
+        actor.shockPenalty = 0;
+    }
+    if (worldTime >= actor.allOutDefenseUntil) {
+        actor.allOutDefenseType = 'NONE';
+    }
+}
+
+export function isAllOutDefenseActive(actor, worldTime = 0) {
+    ensureCombatFields(actor);
+    return actor.allOutDefenseType !== 'NONE' && worldTime < actor.allOutDefenseUntil;
+}
+
+/** Resets all per-round / world-time combat timers (for level init or new delver) */
 export function resetActorRoundDefenses(actor) {
     ensureCombatFields(actor);
+    actor.dodgeTimestamps = [];
+    actor.parryTimestamps = [];
+    actor.blockTimestamps = [];
     actor.dodgesThisTurn = 0;
     actor.parriesThisTurn = 0;
     actor.blocksThisTurn = 0;
+    actor.unbalancedAttackUntil = 0;
     actor.attackedWithUnbalanced = false;
+    actor.shockPenalty = 0;
+    actor.shockExpiresAt = 0;
+    actor.allOutDefenseUntil = 0;
+    actor.allOutDefenseType = 'NONE';
+    actor.nextConsciousnessCheckTime = 0;
+    actor.lastStunRecoveryRollTime = -Infinity;
+    actor.pendingStepDiscount = 0;
+    actor.pendingStepTime = -Infinity;
 }
 
 /** Helper resolving weapon & shield items for either the Player or an Inhabitant */
@@ -205,9 +256,11 @@ function resolveDefenderEquipment(defender, isPlayer) {
 export function chooseBestActiveDefense({
     defender,
     attackerHasWeapon = false,
-    isPlayer = true
+    isPlayer = true,
+    worldTime = 0,
+    excludedTypes = []
 }) {
-    ensureCombatFields(defender);
+    pruneActorWorldTimeStates(defender, worldTime);
     const { weapon, shield, offhand } = resolveDefenderEquipment(defender, isPlayer);
     const db = shield ? (shield.db || 0) : (defender.db || 0);
     const crBonus = isPlayer && hasAdvantage(defender, 'combat_reflexes') ? 1 : 0;
@@ -216,49 +269,72 @@ export function chooseBestActiveDefense({
     const options = [];
 
     // 1. DODGE: Base Dodge (already includes DB & halving on player, or computed here for inhabitants)
-    // Cumulative Dodge penalty: -1 per dodge beyond the first this round (-dodgesThisTurn)
-    let baseDodge;
-    if (isPlayer) {
-        baseDodge = defender.dodge; // recalculatePlayerStats() includes CR, DB, enc, and Reeling/Collapse halving
-    } else {
-        const cond = getVitalCondition(defender);
-        const rawDodge = defender.dodge || 8;
-        const halved = cond.halveMoveAndDodge ? Math.ceil(rawDodge / 2) : rawDodge;
-        baseDodge = halved + db;
-    }
-    const dodgeRepeatPenalty = -(defender.dodgesThisTurn || 0);
-    const effDodge = Math.max(3, baseDodge + dodgeRepeatPenalty + stunMod);
-    const dodgeNotes = [];
-    if (db > 0) dodgeNotes.push(`+${db} DB`);
-    if (dodgeRepeatPenalty < 0) dodgeNotes.push(`${dodgeRepeatPenalty} repeat Dodge`);
-    if (stunMod < 0) dodgeNotes.push('-4 Stunned');
+    // Cumulative Dodge penalty: -1 per dodge beyond the first within the last 1.0s (-dodgesThisTurn)
+    if (!excludedTypes.includes('DODGE')) {
+        let baseDodge;
+        if (isPlayer) {
+            baseDodge = defender.dodge; // recalculatePlayerStats() includes CR, DB, enc, and Reeling/Collapse halving
+        } else {
+            const cond = getVitalCondition(defender);
+            const rawDodge = defender.dodge || 8;
+            const halved = cond.halveMoveAndDodge ? Math.ceil(rawDodge / 2) : rawDodge;
+            baseDodge = halved + db;
+        }
+        const dodgeRepeatPenalty = -(defender.dodgesThisTurn || 0);
+        const effDodge = Math.max(3, baseDodge + dodgeRepeatPenalty + stunMod);
+        const dodgeNotes = [];
+        if (db > 0) dodgeNotes.push(`+${db} DB`);
+        if (dodgeRepeatPenalty < 0) dodgeNotes.push(`${dodgeRepeatPenalty} repeat Dodge`);
+        if (stunMod < 0) dodgeNotes.push('-4 Stunned');
 
-    options.push({
-        type: 'DODGE',
-        label: 'Dodge',
-        itemName: null,
-        target: effDodge,
-        priority: 1,
-        notes: dodgeNotes
-    });
+        options.push({
+            type: 'DODGE',
+            label: 'Dodge',
+            itemName: null,
+            target: effDodge,
+            priority: 1,
+            notes: dodgeNotes
+        });
+    }
 
     // 2. PARRY (GURPS 4e B376):
-    // - Armed with parrying weapon: 3 + floor(effWeaponSkill / 2) + parryMod + DB + CR
-    //   * Unbalanced weapons ('U') cannot parry if already used to attack this turn, and max 1 parry/turn.
-    //   * Multiple parries in one round take -4 per previous parry.
-    // - Unarmed (Player or humanoid with Brawling): 3 + floor(skill / 2) + DB + CR (-3 vs weapons, B376).
-    const canAttemptUnarmedParry = isPlayer || Boolean(defender.canUnarmedParry);
-    if (weapon && weapon.canParry !== false) {
-        const blockedByUnbalancedAttack = Boolean(weapon.unbalanced && defender.attackedWithUnbalanced);
-        const blockedByUnbalancedRepeat = Boolean(weapon.unbalanced && defender.parriesThisTurn >= 1);
+    if (!excludedTypes.includes('PARRY')) {
+        const canAttemptUnarmedParry = isPlayer || Boolean(defender.canUnarmedParry);
+        if (weapon && weapon.canParry !== false) {
+            const blockedByUnbalancedAttack = Boolean(weapon.unbalanced && defender.attackedWithUnbalanced);
+            const blockedByUnbalancedRepeat = Boolean(weapon.unbalanced && defender.parriesThisTurn >= 1);
 
-        if (!blockedByUnbalancedAttack && !blockedByUnbalancedRepeat) {
-            const wSkill = isPlayer ? defender.weaponSkill : (defender.skill || 10);
-            const baseParry = 3 + Math.floor(wSkill / 2) + (weapon.parryMod || 0) + db + crBonus;
-            const repeatParryPenalty = -4 * (defender.parriesThisTurn || 0);
-            const effParry = Math.max(3, baseParry + repeatParryPenalty + stunMod);
+            if (!blockedByUnbalancedAttack && !blockedByUnbalancedRepeat) {
+                const wSkill = isPlayer ? defender.weaponSkill : (defender.skill || 10);
+                const baseParry = 3 + Math.floor(wSkill / 2) + (weapon.parryMod || 0) + db + crBonus;
+                const repeatParryPenalty = -4 * (defender.parriesThisTurn || 0);
+                const effParry = Math.max(3, baseParry + repeatParryPenalty + stunMod);
 
-            const parryNotes = [];
+                const parryNotes = [];
+                if (db > 0) parryNotes.push(`+${db} DB`);
+                if (repeatParryPenalty < 0) parryNotes.push(`${repeatParryPenalty} repeat Parry`);
+                if (stunMod < 0) parryNotes.push('-4 Stunned');
+
+                options.push({
+                    type: 'PARRY',
+                    label: 'Parry',
+                    itemName: weapon.name,
+                    target: effParry,
+                    priority: 2,
+                    notes: parryNotes
+                });
+            }
+        } else if (!weapon && canAttemptUnarmedParry) {
+            const bSkill = isPlayer ? defender.weaponSkill : (defender.skill || 10);
+            const baseParry = 3 + Math.floor(bSkill / 2) + db + crBonus;
+            const bothHandsFree = isPlayer ? !offhand : !shield;
+            const stepPenalty = bothHandsFree ? -2 : -4;
+            const repeatParryPenalty = stepPenalty * (defender.parriesThisTurn || 0);
+            const vsWeaponPenalty = attackerHasWeapon ? -3 : 0; // B376: Brawling parry is -3 against weapons (non-thrust)
+            const effParry = Math.max(3, baseParry + repeatParryPenalty + vsWeaponPenalty + stunMod);
+
+            const parryNotes = ['Unarmed'];
+            if (vsWeaponPenalty < 0) parryNotes.push('-3 vs weapon');
             if (db > 0) parryNotes.push(`+${db} DB`);
             if (repeatParryPenalty < 0) parryNotes.push(`${repeatParryPenalty} repeat Parry`);
             if (stunMod < 0) parryNotes.push('-4 Stunned');
@@ -266,42 +342,16 @@ export function chooseBestActiveDefense({
             options.push({
                 type: 'PARRY',
                 label: 'Parry',
-                itemName: weapon.name,
+                itemName: 'bare hands',
                 target: effParry,
                 priority: 2,
                 notes: parryNotes
             });
         }
-    } else if (!weapon && canAttemptUnarmedParry) {
-        const bSkill = isPlayer ? defender.weaponSkill : (defender.skill || 10);
-        const baseParry = 3 + Math.floor(bSkill / 2) + db + crBonus;
-        // Two free hands reduce unarmed multi-parry penalty to -2 per extra parry (using second hand), else -4
-        const bothHandsFree = isPlayer ? !offhand : !shield;
-        const stepPenalty = bothHandsFree ? -2 : -4;
-        const repeatParryPenalty = stepPenalty * (defender.parriesThisTurn || 0);
-        const vsWeaponPenalty = attackerHasWeapon ? -3 : 0; // B376: Brawling parry is -3 against weapons (non-thrust)
-        const effParry = Math.max(3, baseParry + repeatParryPenalty + vsWeaponPenalty + stunMod);
-
-        const parryNotes = ['Unarmed'];
-        if (vsWeaponPenalty < 0) parryNotes.push('-3 vs weapon');
-        if (db > 0) parryNotes.push(`+${db} DB`);
-        if (repeatParryPenalty < 0) parryNotes.push(`${repeatParryPenalty} repeat Parry`);
-        if (stunMod < 0) parryNotes.push('-4 Stunned');
-
-        options.push({
-            type: 'PARRY',
-            label: 'Parry',
-            itemName: 'bare hands',
-            target: effParry,
-            priority: 2,
-            notes: parryNotes
-        });
     }
 
     // 3. BLOCK (GURPS 4e B375):
-    // Requires equipped shield and blocksThisTurn === 0 (max 1 Block per round).
-    // Formula: 3 + floor(Shield Skill / 2) + blockMod + DB + CR
-    if (shield && (defender.blocksThisTurn || 0) === 0) {
+    if (!excludedTypes.includes('BLOCK') && shield && (defender.blocksThisTurn || 0) === 0) {
         let baseBlock;
         if (isPlayer && typeof defender.block === 'number' && defender.block > 0) {
             baseBlock = defender.block;
@@ -326,23 +376,28 @@ export function chooseBestActiveDefense({
         });
     }
 
+    if (options.length === 0) return null;
     // Sort by highest effective defense target; break ties by Block > Parry > Dodge
     options.sort((a, b) => (b.target - a.target) || (b.priority - a.priority));
     return options[0];
 }
 
-function recordDefenseUsage(defender, chosenDefense) {
+function recordDefenseUsage(defender, chosenDefense, worldTime = 0) {
     if (!chosenDefense) return;
+    ensureCombatFields(defender);
     if (chosenDefense.type === 'DODGE') {
-        defender.dodgesThisTurn = (defender.dodgesThisTurn || 0) + 1;
+        defender.dodgeTimestamps.push(worldTime);
+        defender.dodgesThisTurn = defender.dodgeTimestamps.length;
     } else if (chosenDefense.type === 'PARRY') {
-        defender.parriesThisTurn = (defender.parriesThisTurn || 0) + 1;
+        defender.parryTimestamps.push(worldTime);
+        defender.parriesThisTurn = defender.parryTimestamps.length;
     } else if (chosenDefense.type === 'BLOCK') {
-        defender.blocksThisTurn = (defender.blocksThisTurn || 0) + 1;
+        defender.blockTimestamps.push(worldTime);
+        defender.blocksThisTurn = defender.blockTimestamps.length;
     }
 }
 
-export function processSubZeroInjuryChecks(actor, prevHp, injury, attackerName, logFn, isPlayer = true) {
+export function processSubZeroInjuryChecks(actor, prevHp, injury, attackerName, logFn, isPlayer = true, worldTime = 0) {
     ensureCombatFields(actor);
     const maxHp = actor.maxHp;
     const newHp = actor.hp;
@@ -351,12 +406,17 @@ export function processSubZeroInjuryChecks(actor, prevHp, injury, attackerName, 
     const fitBonus = (isPlayer && hasAdvantage(actor, 'fit')) ? 1 : 0;
     const htkBonus = (isPlayer && hasAdvantage(actor, 'hard_to_kill_2')) ? 2 : 0;
 
-    // 1. Shock Penalty for next turn: -1 per HP lost, up to -4 (B419) — ignored with High Pain Threshold (B59)!
+    // 1. Shock Penalty for next 1.0s: -1 per HP lost, up to -4 (B419) — ignored with High Pain Threshold (B59)!
     if (injury > 0) {
         if (hasHpt) {
             actor.shockPenalty = 0;
+            actor.shockExpiresAt = 0;
         } else {
+            if (worldTime >= (actor.shockExpiresAt || 0)) {
+                actor.shockPenalty = 0;
+            }
             actor.shockPenalty = Math.max(-4, (actor.shockPenalty || 0) - injury);
+            actor.shockExpiresAt = worldTime + ENERGY_PER_SECOND;
         }
     }
 
@@ -469,8 +529,8 @@ export function triggerPlayerUnconsciousness(player, logFn, reason = 'collapsed 
     );
 }
 
-export function checkConsciousnessForActiveManeuver(player, maneuverName, logFn) {
-    ensureCombatFields(player);
+export function checkConsciousnessForActiveManeuver(player, maneuverName, logFn, worldTime = 0) {
+    pruneActorWorldTimeStates(player, worldTime);
     if (player.isDead) return false;
 
     if (player.isUnconscious) {
@@ -482,6 +542,7 @@ export function checkConsciousnessForActiveManeuver(player, maneuverName, logFn)
     const crBonus = hasAdvantage(player, 'combat_reflexes') ? 6 : 0;
 
     if (player.isStunned) {
+        player.lastStunRecoveryRollTime = worldTime;
         const stunTarget = player.ht + fitBonus + crBonus;
         const stunRecovery = evaluateGurpsRoll(stunTarget);
         if (stunRecovery.success) {
@@ -500,6 +561,12 @@ export function checkConsciousnessForActiveManeuver(player, maneuverName, logFn)
     }
 
     if (player.hp > 0) return true;
+
+    // Gate sub-zero consciousness checks to at most once per 1.0s (ENERGY_PER_SECOND)
+    if (worldTime < (player.nextConsciousnessCheckTime || 0)) {
+        return true;
+    }
+    player.nextConsciousnessCheckTime = worldTime + ENERGY_PER_SECOND;
 
     const multBelowZero = Math.floor(Math.abs(player.hp) / player.maxHp);
     const effectiveHt = player.ht + fitBonus - multBelowZero;
@@ -525,20 +592,19 @@ export function checkConsciousnessForActiveManeuver(player, maneuverName, logFn)
     return true;
 }
 
-export function tickPlayerCombatEffectsOnTurnEnd(player, hasNearbyThreats, logFn) {
-    ensureCombatFields(player);
+export function tickPlayerCombatEffectsOnTurnEnd(player, hasNearbyThreats, logFn, worldTime = 0) {
+    pruneActorWorldTimeStates(player, worldTime);
     if (player.isDead) return;
-
-    player.shockPenalty = 0;
 
     const fitBonus = hasAdvantage(player, 'fit') ? 1 : 0;
     const crBonus = hasAdvantage(player, 'combat_reflexes') ? 6 : 0;
 
-    if (player.isStunned) {
+    if (player.isStunned && (worldTime - (player.lastStunRecoveryRollTime ?? -Infinity)) > ENERGY_PER_SECOND) {
+        player.lastStunRecoveryRollTime = worldTime;
         const rec = evaluateGurpsRoll(player.ht + fitBonus + crBonus);
         if (rec.success) {
             player.isStunned = false;
-            logFn(`You recover from Stun at the end of your turn (rolled ${rec.roll} vs ${player.ht + fitBonus + crBonus}).`, 'system');
+            logFn(`You recover from Stun at the end of the second (rolled ${rec.roll} vs ${player.ht + fitBonus + crBonus}).`, 'system');
         }
     }
 
@@ -551,7 +617,7 @@ export function tickPlayerCombatEffectsOnTurnEnd(player, hasNearbyThreats, logFn
                     `Unconscious and bleeding at ${player.hp} HP (failed HT stabilization ${bleedRoll.roll} vs ${player.ht + fitBonus})!`,
                     'warn'
                 );
-                processSubZeroInjuryChecks(player, player.hp + 1, 0, 'exsanguination while unconscious', logFn, true);
+                processSubZeroInjuryChecks(player, player.hp + 1, 0, 'exsanguination while unconscious', logFn, true, worldTime);
                 if (!player.isDead && !hasNearbyThreats && player.unconsciousTurns <= 1) {
                     player.isDead = true;
                     player.deathCause = `Bled out unconscious in the dark at ${player.hp} HP (below -1×HP with no allies to render First Aid)`;
@@ -602,14 +668,16 @@ export function resolvePlayerMeleeAttack({
     player,
     target,
     onTargetSlain,
-    logFn
+    logFn,
+    worldTime = 0
 }) {
-    ensureCombatFields(player);
-    ensureCombatFields(target);
+    pruneActorWorldTimeStates(player, worldTime);
+    pruneActorWorldTimeStates(target, worldTime);
 
     const w = player.equippedWeapon;
-    // Mark unbalanced weapon usage so it cannot Parry during the enemy phase this round (GURPS 4e B269)
+    // Mark unbalanced weapon usage so it cannot Parry for the next 1.0s (GURPS 4e B269)
     if (w && w.unbalanced) {
+        player.unbalancedAttackUntil = worldTime + ENERGY_PER_SECOND;
         player.attackedWithUnbalanced = true;
     }
 
@@ -633,23 +701,52 @@ export function resolvePlayerMeleeAttack({
         const bestDef = chooseBestActiveDefense({
             defender: target,
             attackerHasWeapon: Boolean(w),
-            isPlayer: false
+            isPlayer: false,
+            worldTime
         });
-        recordDefenseUsage(target, bestDef);
+        if (bestDef) {
+            recordDefenseUsage(target, bestDef, worldTime);
 
-        const def = evaluateGurpsRoll(bestDef.target);
-        const noteSuffix = bestDef.notes.length > 0 ? ` [${bestDef.notes.join(', ')}]` : '';
-        const itemClause = bestDef.itemName ? ` with ${bestDef.itemName}` : '';
+            const def = evaluateGurpsRoll(bestDef.target);
+            const noteSuffix = bestDef.notes.length > 0 ? ` [${bestDef.notes.join(', ')}]` : '';
+            const itemClause = bestDef.itemName ? ` with ${bestDef.itemName}` : '';
 
-        if (def.success) {
-            const verb = bestDef.type === 'PARRY'
-                ? 'Parries'
-                : (bestDef.type === 'BLOCK' ? 'Blocks' : 'Dodges');
-            logFn(
-                `You strike at ${target.name} (${atk.roll} vs ${effectiveSkill}${shockNote}), but it ${verb}${itemClause} (rolled ${def.roll} vs ${bestDef.label} ${bestDef.target}${noteSuffix})!`,
-                'combat'
-            );
-            return { hit: false, slain: false };
+            if (def.success) {
+                const verb = bestDef.type === 'PARRY'
+                    ? 'Parries'
+                    : (bestDef.type === 'BLOCK' ? 'Blocks' : 'Dodges');
+                logFn(
+                    `You strike at ${target.name} (${atk.roll} vs ${effectiveSkill}${shockNote}), but it ${verb}${itemClause} (rolled ${def.roll} vs ${bestDef.label} ${bestDef.target}${noteSuffix})!`,
+                    'combat'
+                );
+                return { hit: false, slain: false };
+            }
+
+            if (isAllOutDefenseActive(target, worldTime)) {
+                const secondDef = chooseBestActiveDefense({
+                    defender: target,
+                    attackerHasWeapon: Boolean(w),
+                    isPlayer: false,
+                    worldTime,
+                    excludedTypes: [bestDef.type]
+                });
+                if (secondDef) {
+                    recordDefenseUsage(target, secondDef, worldTime);
+                    const def2 = evaluateGurpsRoll(secondDef.target);
+                    if (def2.success) {
+                        const verb2 = secondDef.type === 'PARRY'
+                            ? 'Parries'
+                            : (secondDef.type === 'BLOCK' ? 'Blocks' : 'Dodges');
+                        const itemClause2 = secondDef.itemName ? ` with ${secondDef.itemName}` : '';
+                        const noteSuffix2 = secondDef.notes.length > 0 ? ` [${secondDef.notes.join(', ')}]` : '';
+                        logFn(
+                            `You strike at ${target.name} (${atk.roll} vs ${effectiveSkill}${shockNote}) past its ${bestDef.label}, but it uses Double Defense and ${verb2}${itemClause2} (rolled ${def2.roll} vs ${secondDef.label} ${secondDef.target}${noteSuffix2})!`,
+                            'combat'
+                        );
+                        return { hit: false, slain: false };
+                    }
+                }
+            }
         }
     }
 
@@ -680,7 +777,7 @@ export function resolvePlayerMeleeAttack({
         return { hit: true, slain: false };
     }
 
-    processSubZeroInjuryChecks(target, prevHp, injury, 'your blow', logFn, false);
+    processSubZeroInjuryChecks(target, prevHp, injury, 'your blow', logFn, false, worldTime);
 
     const unlivingFightPastZero = target.typeId === 'skeleton' || target.typeId === 'gargoyle';
     if (!target.isDead && target.hp <= 0) {
@@ -713,10 +810,11 @@ export function resolvePlayerMeleeAttack({
 export function resolveInhabitantMeleeAttack({
     attacker,
     player,
-    logFn
+    logFn,
+    worldTime = 0
 }) {
-    ensureCombatFields(attacker);
-    ensureCombatFields(player);
+    pruneActorWorldTimeStates(attacker, worldTime);
+    pruneActorWorldTimeStates(player, worldTime);
 
     if (player.isDead) return;
 
@@ -732,17 +830,18 @@ export function resolveInhabitantMeleeAttack({
     const attackerWeapon = attacker.equippedWeapon
         || (attacker.equippedWeaponId ? ITEM_TEMPLATES[attacker.equippedWeaponId] : null);
     if (attackerWeapon && attackerWeapon.unbalanced) {
+        attacker.unbalancedAttackUntil = worldTime + ENERGY_PER_SECOND;
         attacker.attackedWithUnbalanced = true;
     }
 
     const shockMod = attacker.shockPenalty || 0;
-    attacker.shockPenalty = 0;
     const effSkill = Math.max(3, attacker.skill + shockMod);
+    const shockNote = shockMod < 0 ? ` [${shockMod} Shock]` : '';
 
     const atk = evaluateGurpsRoll(effSkill);
     if (!atk.success) {
         logFn(
-            `${attacker.name} lunges with ${attacker.weapon} (rolled ${atk.roll} vs ${effSkill}) and misses.`,
+            `${attacker.name} lunges with ${attacker.weapon} (rolled ${atk.roll} vs ${effSkill}${shockNote}) and misses.`,
             'combat'
         );
         return;
@@ -753,22 +852,54 @@ export function resolveInhabitantMeleeAttack({
         const bestDef = chooseBestActiveDefense({
             defender: player,
             attackerHasWeapon: Boolean(attackerWeapon),
-            isPlayer: true
+            isPlayer: true,
+            worldTime
         });
-        recordDefenseUsage(player, bestDef);
 
-        const def = evaluateGurpsRoll(bestDef.target);
-        const noteSuffix = bestDef.notes.length > 0 ? ` [${bestDef.notes.join(', ')}]` : '';
-        const withClause = bestDef.itemName ? ` with ${bestDef.itemName}` : '';
+        if (bestDef) {
+            recordDefenseUsage(player, bestDef, worldTime);
 
-        if (def.success) {
-            logFn(
-                `${attacker.name} strikes (${atk.roll} vs ${effSkill}), but you ${bestDef.label}${withClause}! (rolled ${def.roll} vs ${bestDef.label} ${bestDef.target}${noteSuffix}).`,
-                'system'
-            );
-            return;
+            const def = evaluateGurpsRoll(bestDef.target);
+            const noteSuffix = bestDef.notes.length > 0 ? ` [${bestDef.notes.join(', ')}]` : '';
+            const withClause = bestDef.itemName ? ` with ${bestDef.itemName}` : '';
+
+            if (def.success) {
+                logFn(
+                    `${attacker.name} strikes (${atk.roll} vs ${effSkill}${shockNote}), but you ${bestDef.label}${withClause}! (rolled ${def.roll} vs ${bestDef.label} ${bestDef.target}${noteSuffix}).`,
+                    'system'
+                );
+                return;
+            }
+
+            if (isAllOutDefenseActive(player, worldTime)) {
+                const secondDef = chooseBestActiveDefense({
+                    defender: player,
+                    attackerHasWeapon: Boolean(attackerWeapon),
+                    isPlayer: true,
+                    worldTime,
+                    excludedTypes: [bestDef.type]
+                });
+                if (secondDef) {
+                    recordDefenseUsage(player, secondDef, worldTime);
+                    const def2 = evaluateGurpsRoll(secondDef.target);
+                    const noteSuffix2 = secondDef.notes.length > 0 ? ` [${secondDef.notes.join(', ')}]` : '';
+                    const withClause2 = secondDef.itemName ? ` with ${secondDef.itemName}` : '';
+
+                    if (def2.success) {
+                        logFn(
+                            `${attacker.name} strikes (${atk.roll} vs ${effSkill}${shockNote}) past your ${bestDef.label} (${def.roll} vs ${bestDef.target}), but Double Defense saves you — you ${secondDef.label}${withClause2}! (rolled ${def2.roll} vs ${secondDef.label} ${secondDef.target}${noteSuffix2}).`,
+                            'system'
+                        );
+                        return;
+                    }
+                    failedDefenseSummary = ` (${bestDef.label} failed: ${def.roll} vs ${bestDef.target}${noteSuffix}; Double Defense ${secondDef.label} failed: ${def2.roll} vs ${secondDef.target}${noteSuffix2})`;
+                } else {
+                    failedDefenseSummary = ` (${bestDef.label} failed: ${def.roll} vs ${bestDef.target}${noteSuffix})`;
+                }
+            } else {
+                failedDefenseSummary = ` (${bestDef.label} failed: ${def.roll} vs ${bestDef.target}${noteSuffix})`;
+            }
         }
-        failedDefenseSummary = ` (${bestDef.label} failed: ${def.roll} vs ${bestDef.target}${noteSuffix})`;
     }
 
     const dmgType = attacker.dmgType || 'cr';
@@ -799,5 +930,5 @@ export function resolveInhabitantMeleeAttack({
         'warn'
     );
 
-    processSubZeroInjuryChecks(player, prevHp, injury, `${attacker.name}'s ${attacker.weapon}`, logFn, true);
+    processSubZeroInjuryChecks(player, prevHp, injury, `${attacker.name}'s ${attacker.weapon}`, logFn, true, worldTime);
 }

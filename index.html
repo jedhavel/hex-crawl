@@ -421,8 +421,8 @@
                         <div id="statFacing" class="font-bold text-amber-400 mt-0.5">E (→)</div>
                     </div>
                     <div class="bg-[#0c0f14] rounded p-1.5 border border-[#1a202c]">
-                        <div class="text-[10px] text-slate-500">MOVE PTS</div>
-                        <div id="statMovePts" class="font-bold text-emerald-400 mt-0.5">5 / 5</div>
+                        <div class="text-[10px] text-slate-500">STANCE</div>
+                        <div id="statStance" class="font-bold text-emerald-400 mt-0.5 truncate">Normal</div>
                     </div>
                 </div>
             </div>
@@ -465,9 +465,9 @@
                             <span class="text-xs font-bold text-amber-400">A</span>
                             <span class="text-[9px] text-slate-400 mt-0.5">← W</span>
                         </button>
-                        <button data-dir="WAIT" id="key-S" class="hex-key w-16 h-9 rounded bg-[#141a24] border border-[#2a3447] hover:border-emerald-400/60 flex flex-col items-center justify-center leading-none" title="Wait / End Turn (S or Space)">
+                        <button data-dir="WAIT" id="key-S" class="hex-key w-16 h-9 rounded bg-[#141a24] border border-[#2a3447] hover:border-emerald-400/60 flex flex-col items-center justify-center leading-none" title="All-Out Defense when enemy visible, else Wait (S); Space always Waits">
                             <span class="text-xs font-bold text-emerald-400">S / ␣</span>
-                            <span class="text-[9px] text-slate-400 mt-0.5">WAIT</span>
+                            <span id="keySLabel" class="text-[9px] text-slate-400 mt-0.5">WAIT</span>
                         </button>
                         <button data-dir="E" id="key-D" class="hex-key w-16 h-9 rounded bg-[#181f2c] border border-[#2f3b52] hover:border-amber-400/60 flex flex-col items-center justify-center leading-none">
                             <span class="text-xs font-bold text-amber-400">D</span>
