@@ -8,4 +8,7 @@ Example progression: potions take up to 2 turns to fetch from backpack, and 4 tu
 Injectors (4+1) Have to prepare the injection. Can prepare ahead of time. Needs syringe and concentrated potion (bottle)
 Auto-injectors (2+1)
 Embedded hardware (0+0) Costs no time, consumeable
-Nano swarm (0+0) Recharges 
+Nano swarm (0+0) Recharges
+
+## Run 
+1. Windows powershell: `python -c "import http.server, socketserver; h = http.server.SimpleHTTPRequestHandler; h.extensions_map.update({'.js': 'application/javascript', '.mjs': 'application/javascript'}); socketserver.TCPServer(('127.0.0.1', 8000), h).serve_forever()"`
