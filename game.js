@@ -40,6 +40,7 @@ import {
  * =========================================================================
  */
 const DEBUG_MODE = false;
+const APP_VERSION = 'v0.1.0';
 
 /**
  * GURPS-Inspired 80x80 Hex Roguelike Prototype
@@ -4112,6 +4113,9 @@ document.getElementById('minimapCanvas').addEventListener('click', (e) => {
 });
 
 function initGame() {
+    const verEl = document.getElementById('hudVersion');
+    if (verEl) verEl.textContent = APP_VERSION;
+
     if (DEBUG_MODE) {
         document.getElementById('debugBadge').classList.remove('hidden');
         document.getElementById('btnReveal').classList.remove('hidden');
